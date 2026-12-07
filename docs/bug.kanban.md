@@ -41,7 +41,7 @@ severity: accepted
 id: {new}
 severity: minor
 
-`any().validate(..)` accepts serde input with exactly `MAX_PARSE_DEPTH` (100) nested containers, while `any().validate_lua(..)` refuses 100 nested tables: the root `lua_transform` frame counts one level on top of the per-table count in `free_convert`. Both refuse with `PARSE_DEPTH_EXCEEDED`; only the boundary differs by one. Found while re-probing PLAN_VM1_value_depth_bound.
+`any().validate(..)` accepts serde input with exactly `MAX_PARSE_DEPTH` (100) nested containers, while `any().validate_lua(..)` refuses 100 nested tables: the root `lua_transform` frame counts one level on top of the per-table count in `free_convert`. Both refuse with `PARSE_DEPTH_EXCEEDED`; only the boundary differs by one. Found while re-probing PLAN_VM1_value_depth_bound. When aligning, keep the value-depth count (containers only, as in `ValueSerializer`) separate from the schema-recursion guard (`lua_transform` enters `ParseContext` on every schema call, including terminal frames on typed paths), so the stack guard is not weakened. The current Lua counting follows `docs/architecture/lua.md` ("each schema step and each freely converted table"), so the fix also changes that rule; typed schemas can hit the schema-step limit at 100 container levels on both routes, the clean repro is `any()` with 100 singleton arrays/tables.
 
 ## In Progress
 id: zrx9bug0col0inprogress01
