@@ -36,12 +36,55 @@ pub struct LuaTable {
 }
 
 // ---------------------------------------------------------------------------
+// Transform-pass depth guards
+// ---------------------------------------------------------------------------
+
+// The transform pass carries two independent bounds. `schema` counts schema
+// steps exactly as the parse pass does, so a deep schema stops here as it would
+// there. `tables` counts the Lua tables open on the current path — the value
+// depth — and refuses beyond `MAX_PARSE_DEPTH` containers, the same boundary
+// `ZerxValue::from_serialize` applies to serde input. Mixing both into one
+// counter would make the Lua boundary one level stricter than the serde one
+// (the root schema step plus every table). Native recursion stays bounded by
+// the schema steps alone, because free conversion walks its tables without
+// recursing (see `free_convert`).
+struct TransformCtx {
+    schema: ParseContext,
+    tables: usize,
+}
+
+impl TransformCtx {
+    fn new() -> Self {
+        TransformCtx {
+            schema: ParseContext::new(),
+            tables: 0,
+        }
+    }
+
+    // On error the count is left unchanged and exit_table must not be called.
+    fn enter_table(&mut self) -> Result<(), ZerxError> {
+        if self.tables >= MAX_PARSE_DEPTH {
+            return Err(ZerxError::new(
+                ErrorCode::PARSE_DEPTH_EXCEEDED,
+                format!("input value nesting exceeds maximum depth of {MAX_PARSE_DEPTH}"),
+            ));
+        }
+        self.tables += 1;
+        Ok(())
+    }
+
+    fn exit_table(&mut self) {
+        self.tables -= 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Schema::validate_lua — public entry point
 // ---------------------------------------------------------------------------
 
 impl Schema {
     pub fn validate_lua(&self, lua: &LuaValue) -> Result<ZerxValue, ZerxError> {
-        let zv = self.lua_transform(lua, &mut ParseContext::new())?;
+        let zv = self.lua_transform(lua, &mut TransformCtx::new())?;
         self.parse_present(&zv, &mut ParseContext::new())
     }
 
@@ -49,7 +92,7 @@ impl Schema {
     fn lua_transform(
         &self,
         lua: &LuaValue,
-        ctx: &mut ParseContext,
+        ctx: &mut TransformCtx,
     ) -> Result<ZerxValue, ZerxError> {
         // Resolve Lazy layers (mirrors delta.rs:resolve_lazy). A lazy that
         // resolves only to further lazies never reaches a concrete kind, so the
@@ -68,10 +111,29 @@ impl Schema {
             current = (*inner).clone();
         }
 
-        // One depth level per lua_transform call; on error do NOT call exit (balanced contract).
-        ctx.enter()?;
+        // One schema-recursion level per lua_transform call; on error do NOT call
+        // exit (balanced contract). A table this step unpacks also opens one
+        // value level, counted apart from the schema steps (see TransformCtx).
+        ctx.schema.enter()?;
+        let unpacks = matches!(lua, LuaValue::Table(_))
+            && matches!(
+                current.kind,
+                SchemaKind::Array(_)
+                    | SchemaKind::Tuple(_)
+                    | SchemaKind::Record(_)
+                    | SchemaKind::Object(_)
+            );
+        if unpacks {
+            if let Err(e) = ctx.enter_table() {
+                ctx.schema.exit();
+                return Err(e);
+            }
+        }
         let result = current.lua_transform_inner(lua, ctx);
-        ctx.exit();
+        if unpacks {
+            ctx.exit_table();
+        }
+        ctx.schema.exit();
         result
     }
 
@@ -97,7 +159,7 @@ impl Schema {
     fn lua_transform_inner(
         &self,
         lua: &LuaValue,
-        ctx: &mut ParseContext,
+        ctx: &mut TransformCtx,
     ) -> Result<ZerxValue, ZerxError> {
         match &self.kind {
             SchemaKind::Lazy(_) => unreachable!("Lazy resolved before lua_transform_inner"),
@@ -500,63 +562,143 @@ fn base_convert(lua: &LuaValue) -> ZerxValue {
 }
 
 // ---------------------------------------------------------------------------
-// free_convert — schema-independent recursive mapping
+// free_convert — schema-independent mapping
 // ---------------------------------------------------------------------------
 
-// Every table level counts against the same depth limit as the schema-directed
-// pass: under `any`/`json` or an unknown passthrough key no schema bounds the
-// recursion, and an unbounded table tree would overflow the stack.
-fn free_convert(lua: &LuaValue, ctx: &mut ParseContext) -> Result<ZerxValue, ZerxError> {
-    if let LuaValue::Table(_) = lua {
-        ctx.enter()?;
-        let result = free_convert_inner(lua, ctx);
-        ctx.exit();
-        return result;
-    }
-    free_convert_inner(lua, ctx)
+// Every table level counts against the value-depth limit: under `any`/`json` or
+// an unknown passthrough key no schema bounds the recursion. The conversion
+// walks the table tree with an explicit stack instead of recursing, so freely
+// converted tables add no native frames on top of the schema steps above them;
+// the stack bound of the transform pass stays that of its schema steps alone.
+fn free_convert(lua: &LuaValue, ctx: &mut TransformCtx) -> Result<ZerxValue, ZerxError> {
+    let LuaValue::Table(root) = lua else {
+        return Ok(free_scalar(lua));
+    };
+    let base = ctx.tables;
+    let result = free_convert_tree(root, ctx);
+    // Every frame opened on the way is closed, also on an early error.
+    ctx.tables = base;
+    result
 }
 
-fn free_convert_inner(lua: &LuaValue, ctx: &mut ParseContext) -> Result<ZerxValue, ZerxError> {
-    match lua {
-        LuaValue::Nil => Ok(ZerxValue::Null),
-        LuaValue::Boolean(b) => Ok(ZerxValue::Bool(*b)),
-        LuaValue::Integer(n) => Ok(ZerxValue::I64(*n)),
-        LuaValue::Float(f) => Ok(ZerxValue::F64(*f)),
-        LuaValue::Bytes(b) => Ok(bytes_to_string_or_bytes(b)),
-        LuaValue::Table(t) => {
-            let has_array = !t.array.is_empty();
-            let has_hash = !t.hash.is_empty();
-            if has_array && has_hash {
-                // Mixed table cannot be represented as a single JSON-shaped value.
-                return Err(ZerxError::new(
-                    ErrorCode::LUA_SHAPE_MISMATCH,
-                    "mixed table (non-empty array and hash parts) cannot be represented as a single value",
-                ));
+// One open table of the walk, with the output built so far.
+enum FreeFrame<'a> {
+    Array {
+        items: std::iter::Enumerate<std::slice::Iter<'a, LuaValue>>,
+        out: Vec<ZerxValue>,
+    },
+    Object {
+        entries: std::iter::Enumerate<std::slice::Iter<'a, (LuaValue, LuaValue)>>,
+        out: Map,
+    },
+}
+
+impl<'a> FreeFrame<'a> {
+    fn open(t: &'a LuaTable, ctx: &mut TransformCtx) -> Result<Self, ZerxError> {
+        ctx.enter_table()?;
+        let has_array = !t.array.is_empty();
+        let has_hash = !t.hash.is_empty();
+        if has_array && has_hash {
+            // Mixed table cannot be represented as a single JSON-shaped value.
+            return Err(ZerxError::new(
+                ErrorCode::LUA_SHAPE_MISMATCH,
+                "mixed table (non-empty array and hash parts) cannot be represented as a single value",
+            ));
+        }
+        Ok(if has_hash {
+            // Hash-only → Object.
+            FreeFrame::Object {
+                entries: t.hash.iter().enumerate(),
+                out: Map::new(),
             }
-            if has_hash {
-                // Hash-only → Object; decode keys and free-convert values.
-                let mut output = Map::new();
-                for (idx, (k, v)) in t.hash.iter().enumerate() {
-                    let key = decode_key(k).map_err(|e| prepend(e, idx.to_string()))?;
-                    match free_convert(v, ctx) {
-                        Ok(val) => output.insert(key.clone(), val),
-                        Err(e) => return Err(prepend(e, key)),
-                    }
-                }
-                Ok(ZerxValue::Object(output))
-            } else {
-                // Array-only or empty → Array (empty table bias: empty → empty Array).
-                let mut out = Vec::with_capacity(t.array.len());
-                for (idx, elem) in t.array.iter().enumerate() {
-                    match free_convert(elem, ctx) {
-                        Ok(v) => out.push(v),
-                        Err(e) => return Err(prepend(e, idx.to_string())),
-                    }
-                }
-                Ok(ZerxValue::Array(out))
+        } else {
+            // Array-only or empty → Array (empty table bias: empty → empty Array).
+            FreeFrame::Array {
+                items: t.array.iter().enumerate(),
+                out: Vec::with_capacity(t.array.len()),
+            }
+        })
+    }
+
+    // The next child in input order with its path segment; a hash key is
+    // decoded here, so a bad key surfaces before the entries after it.
+    fn next_child(&mut self, path: &[String]) -> Result<Option<(String, &'a LuaValue)>, ZerxError> {
+        match self {
+            FreeFrame::Array { items, .. } => Ok(items.next().map(|(i, v)| (i.to_string(), v))),
+            FreeFrame::Object { entries, .. } => match entries.next() {
+                None => Ok(None),
+                Some((i, (k, v))) => match decode_key(k) {
+                    Ok(key) => Ok(Some((key, v))),
+                    Err(e) => Err(at_path(e, path, Some(i.to_string()))),
+                },
+            },
+        }
+    }
+
+    fn push(&mut self, segment: String, value: ZerxValue) {
+        match self {
+            FreeFrame::Array { out, .. } => out.push(value),
+            FreeFrame::Object { out, .. } => {
+                out.insert(segment, value);
             }
         }
     }
+
+    fn finish(self) -> ZerxValue {
+        match self {
+            FreeFrame::Array { out, .. } => ZerxValue::Array(out),
+            FreeFrame::Object { out, .. } => ZerxValue::Object(out),
+        }
+    }
+}
+
+fn free_convert_tree(root: &LuaTable, ctx: &mut TransformCtx) -> Result<ZerxValue, ZerxError> {
+    let mut stack = vec![FreeFrame::open(root, ctx)?];
+    // `path[i]` is the segment in `stack[i]` that leads to `stack[i + 1]`.
+    let mut path: Vec<String> = Vec::new();
+    loop {
+        let top = stack.last_mut().expect("walk keeps at least one frame");
+        match top.next_child(&path)? {
+            Some((segment, LuaValue::Table(t))) => {
+                path.push(segment);
+                let frame = FreeFrame::open(t, ctx).map_err(|e| at_path(e, &path, None))?;
+                stack.push(frame);
+            }
+            Some((segment, leaf)) => top.push(segment, free_scalar(leaf)),
+            None => {
+                let done = stack.pop().expect("top frame present").finish();
+                ctx.exit_table();
+                match stack.last_mut() {
+                    None => return Ok(done),
+                    Some(parent) => {
+                        let segment = path.pop().expect("one segment per child frame");
+                        parent.push(segment, done);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn free_scalar(lua: &LuaValue) -> ZerxValue {
+    match lua {
+        LuaValue::Nil => ZerxValue::Null,
+        LuaValue::Boolean(b) => ZerxValue::Bool(*b),
+        LuaValue::Integer(n) => ZerxValue::I64(*n),
+        LuaValue::Float(f) => ZerxValue::F64(*f),
+        LuaValue::Bytes(b) => bytes_to_string_or_bytes(b),
+        LuaValue::Table(_) => unreachable!("tables are walked by free_convert_tree"),
+    }
+}
+
+// Place an error raised inside the walk at its position: the segments of the
+// open frames, then an optional entry segment, then the error's own path.
+fn at_path(mut e: ZerxError, path: &[String], entry: Option<String>) -> ZerxError {
+    let mut full: Vec<String> = path.to_vec();
+    full.extend(entry);
+    full.append(&mut e.path);
+    e.path = full;
+    e
 }
 
 // ---------------------------------------------------------------------------
@@ -1558,6 +1700,149 @@ mod tests {
                 let err = schema.validate_lua(&v).unwrap_err();
                 assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
                 std::mem::forget(v);
+            })
+            .expect("spawn deep-test thread")
+            .join()
+            .expect("deep-test thread panicked");
+    }
+
+    // --- depth boundary: Lua route vs serde route ---
+
+    // `depth` nested singleton containers around a boolean leaf, built the same
+    // way for both routes: as Lua tables and as serde_json values.
+    fn lua_seqs(depth: usize) -> LuaValue {
+        let mut v = LuaValue::Boolean(true);
+        for _ in 0..depth {
+            v = table(vec![v], vec![]);
+        }
+        v
+    }
+
+    fn lua_maps(depth: usize) -> LuaValue {
+        let mut v = LuaValue::Boolean(true);
+        for _ in 0..depth {
+            v = table(vec![], vec![hash_entry("k", v)]);
+        }
+        v
+    }
+
+    fn json_seqs(depth: usize) -> serde_json::Value {
+        let mut v = serde_json::json!(true);
+        for _ in 0..depth {
+            v = serde_json::json!([v]);
+        }
+        v
+    }
+
+    fn json_maps(depth: usize) -> serde_json::Value {
+        let mut v = serde_json::json!(true);
+        for _ in 0..depth {
+            v = serde_json::json!({ "k": v });
+        }
+        v
+    }
+
+    // The error position is not compared: serde input is refused by
+    // `from_serialize` before any schema step runs, so it carries no path,
+    // while the Lua transform refuses at the table or step where it stops.
+    fn outcome(r: Result<ZerxValue, ZerxError>) -> Result<ZerxValue, ErrorCode> {
+        r.map_err(|e| e.code)
+    }
+
+    #[test]
+    fn free_conversion_depth_boundary_matches_serde() {
+        for schema in [Schema::from(any()), Schema::from(json())] {
+            let lua = schema.validate_lua(&lua_seqs(MAX_PARSE_DEPTH)).unwrap();
+            let serde = schema.validate(&json_seqs(MAX_PARSE_DEPTH)).unwrap();
+            assert_eq!(lua, serde);
+            let lua = schema.validate_lua(&lua_maps(MAX_PARSE_DEPTH)).unwrap();
+            let serde = schema.validate(&json_maps(MAX_PARSE_DEPTH)).unwrap();
+            assert_eq!(lua, serde);
+
+            for deep in [lua_seqs(MAX_PARSE_DEPTH + 1), lua_maps(MAX_PARSE_DEPTH + 1)] {
+                let err = schema.validate_lua(&deep).unwrap_err();
+                assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+            }
+            for deep in [
+                json_seqs(MAX_PARSE_DEPTH + 1),
+                json_maps(MAX_PARSE_DEPTH + 1),
+            ] {
+                let err = schema.validate(&deep).unwrap_err();
+                assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+            }
+        }
+    }
+
+    #[test]
+    fn passthrough_value_depth_counts_schema_directed_tables() {
+        // One object level plus `extra` free tables: the containers along the
+        // path count together, on both routes.
+        let schema: Schema = object([("x", number().into())]).passthrough().into();
+        for (extra, ok) in [(MAX_PARSE_DEPTH - 1, true), (MAX_PARSE_DEPTH, false)] {
+            let lua = table(
+                vec![],
+                vec![
+                    hash_entry("x", LuaValue::Integer(1)),
+                    hash_entry("e", lua_seqs(extra)),
+                ],
+            );
+            let json = serde_json::json!({ "x": 1, "e": json_seqs(extra) });
+            let lua = schema.validate_lua(&lua);
+            let serde = schema.validate(&json);
+            assert_eq!(lua.is_ok(), ok, "lua at {extra}: {lua:?}");
+            assert_eq!(serde.is_ok(), ok, "serde at {extra}: {serde:?}");
+            if !ok {
+                assert_eq!(lua.unwrap_err().code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+                assert_eq!(serde.unwrap_err().code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+            }
+        }
+    }
+
+    #[test]
+    fn typed_depth_boundary_matches_serde() {
+        // Typed schemas nest one schema step per container plus the leaf step,
+        // so they reach the schema-step limit first; both routes must agree on
+        // every depth around the boundary.
+        for depth in [
+            MAX_PARSE_DEPTH - 2,
+            MAX_PARSE_DEPTH - 1,
+            MAX_PARSE_DEPTH,
+            MAX_PARSE_DEPTH + 1,
+        ] {
+            let mut seq: Schema = boolean().into();
+            let mut map: Schema = boolean().into();
+            for _ in 0..depth {
+                seq = array(seq).into();
+                map = object([("k", map)]).into();
+            }
+            assert_eq!(
+                outcome(seq.validate_lua(&lua_seqs(depth))),
+                outcome(seq.validate(&json_seqs(depth))),
+                "array depth {depth}"
+            );
+            assert_eq!(
+                outcome(map.validate_lua(&lua_maps(depth))),
+                outcome(map.validate(&json_maps(depth))),
+                "object depth {depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_steps_and_free_tables_together_stay_on_a_small_stack() {
+        // The worst case the two separate bounds allow: the schema-step limit
+        // used up by non-container steps, then the value-depth limit used up by
+        // freely converted tables beneath them.
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut schema: Schema = any().into();
+                for _ in 0..(MAX_PARSE_DEPTH - 1) {
+                    schema = union([schema, null().into()]).into();
+                }
+                assert!(schema.validate_lua(&lua_seqs(MAX_PARSE_DEPTH)).is_ok());
+                // Refused; the union reports its variants' depth error as a mismatch.
+                assert!(schema.validate_lua(&lua_seqs(MAX_PARSE_DEPTH + 1)).is_err());
             })
             .expect("spawn deep-test thread")
             .join()

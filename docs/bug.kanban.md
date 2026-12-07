@@ -36,18 +36,18 @@ severity: accepted
 
 `ZerxValue`'s and `LuaValue`'s derived `Clone`, `Drop`, `PartialEq`, `Debug` and `Serialize` recurse once per nesting level; a value a few thousand levels deep overflows a 2 MB debug stack (clone/eq/Debug ~5 000, drop ~20 000, as `serde_json::Value`). Since 3.2.1 zerx never builds or keeps such a value: serde input, Lua input, `replace` results and builder values (`default`/`meta`/`example`/`literal`) are bounded at `MAX_PARSE_DEPTH` (PLAN_VM1_value_depth_bound). Still outside that guarantee: a caller's own clone/drop/`==`/`Debug`/`Serialize` of a deep value it built itself, and deep values captured in the caller's `refine` closures or custom `Validator`s. An iterative `impl Drop` on the public enum would break by-value variant destructuring (E0509) and needs a major version. Decided by the supervisor (DevLead, 2026-11-21): no `impl Drop` and no major version for this; revisit only if a consumer needs it.
 
+## In Progress
+id: zrx9bug0col0inprogress01
+
+## Done
+id: zrx9bug0col0done00000001
+
 ### Lua depth boundary is one level stricter than the serde boundary
 
 id: {new}
 severity: minor
 
 `any().validate(..)` accepts serde input with exactly `MAX_PARSE_DEPTH` (100) nested containers, while `any().validate_lua(..)` refuses 100 nested tables: the root `lua_transform` frame counts one level on top of the per-table count in `free_convert`. Both refuse with `PARSE_DEPTH_EXCEEDED`; only the boundary differs by one. Found while re-probing PLAN_VM1_value_depth_bound. When aligning, keep the value-depth count (containers only, as in `ValueSerializer`) separate from the schema-recursion guard (`lua_transform` enters `ParseContext` on every schema call, including terminal frames on typed paths), so the stack guard is not weakened. The current Lua counting follows `docs/architecture/lua.md` ("each schema step and each freely converted table"), so the fix also changes that rule; typed schemas can hit the schema-step limit at 100 container levels on both routes, the clean repro is `any()` with 100 singleton arrays/tables.
-
-## In Progress
-id: zrx9bug0col0inprogress01
-
-## Done
-id: zrx9bug0col0done00000001
 
 ### `parse_delta` navigates past a defective schema node
 
