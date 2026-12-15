@@ -30,6 +30,7 @@
 - `Schema::to_json_schema()` — infallible export producing a Draft 2020-12 JSON Schema document (`serde_json::Value`).
 - `Schema::to_json_schema_with(opts: &ExportOptions)` — same, with optional `$schema` dialect URI injection.
 - `from_json_schema(&serde_json::Value) -> Result<Schema, ZerxError>` — fallible import of a Draft 2020-12 JSON Schema document back into a `Schema`.
+- The JSON Schema import profile `zerx-json-schema-import`, defined under *Constraints* in *Profile `zerx-json-schema-import`*, is the named dialect external specifications cite.
 
 ## External Services
 
@@ -40,6 +41,19 @@
 - `serde_json` — the JSON value model used by all exported documents and validator fragment contributions.
 
 ## Constraints
+
+### Profile `zerx-json-schema-import`
+
+- The profile `zerx-json-schema-import`, version `3.2.4`, MUST mean the import rules of this file as released in zerx 3.2.4, applied by `from_json_schema` with no policy and no strip disposition.
+- A profile version MUST be the zerx release whose rules it names; a later release MUST NOT be assumed to implement a profile version until this section names that release.
+- A schema document conforms to the profile only when `from_json_schema` imports it without error; a document the import refuses is outside the profile, not partially supported.
+- An assertion keyword MUST be consumed, vacuous or refused under *Assertion keyword coverage*; the refused applicators are listed under *Import fallibility and error codes*.
+- A keyword that is neither an assertion nor a reconstructed annotation MUST be carried as `meta` and MUST NOT affect validation.
+- The format markers MUST select kinds as stated under *Format-marker kind mapping*; `buffer` denotes raw bytes, a meaning generic JSON Schema validators do not share.
+- An absent `additionalProperties` on a regular object MUST mean strict, as stated under *`additionalProperties` import shapes*.
+- Integer and number bounds MUST follow the `minimum`/`maximum` rules under *Assertion keyword coverage*; these limit schema bounds, not payload values.
+- An exported document MUST NOT be assumed to re-import as an equal schema: *Fail-closed export* nodes export as `false` or null-only, and refinements and caller-side modes are not exported.
+- An import through a policy (`policy`) or with a strip disposition MUST NOT be described as this profile, because it changes what a document means.
 
 ### Export pipeline order
 
