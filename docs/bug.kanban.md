@@ -12,6 +12,13 @@ id: zrx9bug0col0open00000001
 
 Reported but not yet being worked on.
 
+### serde_json `arbitrary_precision` numbers validate as objects
+
+id: {new}
+severity: major
+
+When a build enables serde_json's `arbitrary_precision` feature (Cargo unifies it across the dependency graph), a `serde_json::Value` number serializes as the private struct `$serde_json::private::Number` holding the lexeme. `ZerxValue::from_serialize` and `validate` turn it into an `Object`, so numeric schemas reject it with `type_mismatch` and an imported `default: 1` fails to fill. Found in the Heron Lattice spec review (scratch repro under `/tmp/lattice-ap`); predates the review. The fix direction (recognise the token and parse the lexeme into U64/I64/F64, or refuse it with a typed error) is open.
+
 ### Colliding `pattern`/`format` validators export only the last
 
 id: {new}
