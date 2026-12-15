@@ -45,6 +45,7 @@
 ### Profile `zerx-json-schema-import`
 
 - The profile `zerx-json-schema-import`, version `3.2.4`, MUST mean the import rules of this file as released in zerx 3.2.4, applied by `from_json_schema` with no policy and no strip disposition.
+- The profile identifier is a citation name and MUST NOT be used as a `$schema` URI.
 - A profile version MUST be the zerx release whose rules it names; a later release MUST NOT be assumed to implement a profile version until this section names that release.
 - A schema document conforms to the profile only when `from_json_schema` imports it without error; a document the import refuses is outside the profile, not partially supported.
 - An assertion keyword MUST be consumed, vacuous or refused under *Assertion keyword coverage*; the refused applicators are listed under *Import fallibility and error codes*.
