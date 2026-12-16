@@ -107,8 +107,9 @@ and lockfile keep `arbitrary_precision` out of the root dependency graph; both l
 same dependency versions. The fixture runs the full library suite, including generic payload
 serialization and validation, plus its feature integration tests. These confirm actual feature
 activation, numeric payload conversion, overflow/invalid float refusal, retained `-0`, upstream
-bare-`-0` sign loss and the preserved unchecked importer integer-grammar limitation. The shared probe test asserts
-the resolved feature state in each configuration. `import-ap` uses a separate
+bare-`-0` sign loss and the preserved unchecked importer integer-grammar limitation. The shared `import_embedded_number_feature_graph_contract` test asserts that the default
+dependency graph MUST NOT enable `arbitrary_precision`, and that the isolated fixture MUST
+enable it. It runs in the existing `test`, `test core` and `import-ap` gates. `import-ap` uses a separate
 `<target>/verify/import-ap` build cache.
 
 Shared tests compare integer variants and bit-identical correctly rounded floats in both graphs.

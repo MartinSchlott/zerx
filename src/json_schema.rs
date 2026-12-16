@@ -3081,12 +3081,18 @@ mod tests {
     }
 
     #[test]
-    fn import_embedded_number_feature_probe() {
-        let expected = env!("CARGO_PKG_NAME") == "zerx-json-schema-arbitrary-precision-tests";
-        assert_eq!(
-            crate::numeric::json_numbers_have_arbitrary_precision(),
-            expected
-        );
+    fn import_embedded_number_feature_graph_contract() {
+        if env!("CARGO_PKG_NAME") == "zerx" {
+            assert!(
+                !crate::numeric::json_numbers_have_arbitrary_precision(),
+                "the default dependency graph must not enable serde_json/arbitrary_precision"
+            );
+        } else {
+            assert!(
+                crate::numeric::json_numbers_have_arbitrary_precision(),
+                "the isolated fixture must enable serde_json/arbitrary_precision"
+            );
+        }
     }
 
     #[test]
