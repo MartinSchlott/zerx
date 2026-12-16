@@ -21,11 +21,12 @@ pending_reason=
 usage_text() {
   cat <<'EOF'
 Usage:
-  scripts/verify all                  # fmt, lint, test (both variants), api
+  scripts/verify all                  # fmt, lint, test (both variants), import-ap, api
   scripts/verify fmt
   scripts/verify lint
   scripts/verify test [FILTER]        # all-features variant
   scripts/verify test core [FILTER]   # feature-off variant
+  scripts/verify import-ap            # isolated arbitrary_precision importer tests
   scripts/verify api [FILTER]
 EOF
 }
@@ -331,6 +332,7 @@ emit_timeout() {
 gate_target_dir() {
   case "$1" in
   test-core) echo "${CARGO_OUTPUT_DIR}/verify/core" ;;
+  import-ap) echo "${CARGO_OUTPUT_DIR}/verify/import-ap" ;;
   *) echo "${CARGO_OUTPUT_DIR}/verify/lua" ;;
   esac
 }
@@ -352,10 +354,10 @@ run_gate() {
   target_dir=$(gate_target_dir "$gate_id")
   case "$gate_id" in
   fmt)
-    cmd=(cargo fmt --all -- --check)
+    cmd=(bash -c 'cargo fmt --all -- --check && cargo fmt --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all -- --check')
     ;;
   lint)
-    cmd=(cargo clippy --all-features --all-targets -- -D warnings)
+    cmd=(bash -c 'cargo clippy --all-features --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all-features --all-targets -- -D warnings')
     ;;
   test)
     cmd=(cargo test --lib --all-features)
@@ -364,6 +366,9 @@ run_gate() {
   test-core)
     cmd=(cargo test --lib)
     [ -n "$filter" ] && cmd+=("$filter")
+    ;;
+  import-ap)
+    cmd=(cargo test --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --lib --test import_embedded_feature --all-features import_embedded_)
     ;;
   api)
     cmd=(cargo test --doc --all-features)
@@ -503,7 +508,7 @@ filter=""
 case "$1" in
 all)
   [ "$argc" -eq 1 ] || fail_usage "'all' does not accept extra arguments"
-  gates_to_run="fmt lint test test-core api"
+  gates_to_run="fmt lint test test-core import-ap api"
   ;;
 fmt)
   [ "$argc" -eq 1 ] || fail_usage "'fmt' does not accept extra arguments"
@@ -525,6 +530,10 @@ test)
     gates_to_run="test"
     filter="$2"
   fi
+  ;;
+import-ap)
+  [ "$argc" -eq 1 ] || fail_usage "'import-ap' does not accept extra arguments"
+  gates_to_run="import-ap"
   ;;
 api)
   if [ "$argc" -eq 1 ]; then

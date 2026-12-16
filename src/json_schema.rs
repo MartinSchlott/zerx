@@ -733,6 +733,75 @@ pub(crate) fn import_document_depth_error() -> ZerxError {
     )
 }
 
+// Convert embedded JSON directly: Number's Serialize protocol depends on
+// serde_json features and is not the JSON value model.
+fn json_to_zerx(value: &serde_json::Value) -> Result<ZerxValue, ZerxError> {
+    fn convert(value: &serde_json::Value, depth: usize) -> Result<ZerxValue, ZerxError> {
+        use serde_json::Value;
+        if matches!(value, Value::Array(_) | Value::Object(_)) && depth >= MAX_PARSE_DEPTH {
+            return Err(ZerxError::new(
+                ErrorCode::PARSE_DEPTH_EXCEEDED,
+                format!("input value nesting exceeds maximum depth of {MAX_PARSE_DEPTH}"),
+            ));
+        }
+        Ok(match value {
+            Value::Null => ZerxValue::Null,
+            Value::Bool(v) => ZerxValue::Bool(*v),
+            Value::String(v) => ZerxValue::String(v.clone()),
+            Value::Number(number) => json_number_to_zerx(number)?,
+            Value::Array(items) => ZerxValue::Array(
+                items
+                    .iter()
+                    .map(|v| convert(v, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Value::Object(items) => ZerxValue::Object(
+                items
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), convert(v, depth + 1)?)))
+                    .collect::<Result<_, ZerxError>>()?,
+            ),
+        })
+    }
+    convert(value, 0)
+}
+
+fn json_number_to_zerx(number: &serde_json::Number) -> Result<ZerxValue, ZerxError> {
+    let lexeme = number.to_string();
+    if !lexeme.contains(['.', 'e', 'E']) && lexeme != "-0" {
+        if lexeme.starts_with('-') {
+            if let Ok(v) = lexeme.parse::<i64>() {
+                return Ok(ZerxValue::I64(v));
+            }
+        } else if let Ok(v) = lexeme.parse::<u64>() {
+            return Ok(ZerxValue::U64(v));
+        }
+    }
+
+    // This documented constructor accepts out-of-range integers only with
+    // arbitrary_precision. Native floats must keep their stored bits; retained
+    // lexemes must use serde_json's typed numeric parser, whose rounding matches
+    // its feature-off Value parser (unlike str::parse::<f64>).
+    let float = if json_numbers_have_arbitrary_precision() {
+        serde_json::from_str::<f64>(&lexeme)
+            .map_err(|e| ZerxError::new(ErrorCode::SERIALIZATION_FAILED, e.to_string()))?
+    } else {
+        number.as_f64().ok_or_else(|| {
+            ZerxError::new(
+                ErrorCode::SERIALIZATION_FAILED,
+                "JSON number is not representable",
+            )
+        })?
+    };
+    Ok(ZerxValue::F64(float))
+}
+
+fn json_numbers_have_arbitrary_precision() -> bool {
+    // Probe resolved serde_json features without exposing a production switch.
+    static ARBITRARY_PRECISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARBITRARY_PRECISION.get_or_init(|| serde_json::Number::from_u128(u128::MAX).is_some())
+}
+
 // ---------------------------------------------------------------------------
 // Public import surface
 // ---------------------------------------------------------------------------
@@ -1113,7 +1182,7 @@ fn static_keyword_holds(
             let arr = member.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
             let mut values = Vec::with_capacity(arr.len());
             for item in arr {
-                values.push(ZerxValue::from_serialize(item).map_err(|e| e.at(path.to_vec()))?);
+                values.push(json_to_zerx(item).map_err(|e| e.at(path.to_vec()))?);
             }
             crate::types::first_duplicate(&values).is_none()
         }
@@ -1952,7 +2021,7 @@ fn import_enum_const_step(
     // must refuse a too-deep constant before serde_json recurses over it.
     let const_zv = if has_const {
         Some(
-            ZerxValue::from_serialize(obj.get("const").expect("`const` present"))
+            json_to_zerx(obj.get("const").expect("`const` present"))
                 .map_err(|e| e.at(path.to_vec()))?,
         )
     } else {
@@ -1988,7 +2057,7 @@ fn import_enum_const_step(
         let const_zv = const_zv.as_ref().expect("`const` present");
         let mut is_member = false;
         for member in arr {
-            let member_zv = ZerxValue::from_serialize(member).map_err(|e| e.at(path.to_vec()))?;
+            let member_zv = json_to_zerx(member).map_err(|e| e.at(path.to_vec()))?;
             if crate::types::literal_eq(&member_zv, const_zv) {
                 is_member = true;
                 break;
@@ -2036,7 +2105,7 @@ fn import_enum_const_step(
         } else {
             let mut lit_variants: Vec<Schema> = Vec::new();
             for v in arr {
-                let zv = ZerxValue::from_serialize(v).map_err(|e| e.at(path.to_vec()))?;
+                let zv = json_to_zerx(v).map_err(|e| e.at(path.to_vec()))?;
                 lit_variants.push(crate::literal(zv).into());
             }
             *base = Some(crate::union(lit_variants).into());
@@ -2591,12 +2660,12 @@ fn finish_import_node(
         schema = schema.title(title);
     }
     if let Some(def_val) = obj.get("default") {
-        let zv = ZerxValue::from_serialize(def_val).map_err(|e| e.at(path.to_vec()))?;
+        let zv = json_to_zerx(def_val).map_err(|e| e.at(path.to_vec()))?;
         schema = schema.default(zv);
     }
     if let Some(examples) = obj.get("examples").and_then(|v| v.as_array()) {
         if let Some(first) = examples.first() {
-            let zv = ZerxValue::from_serialize(first).map_err(|e| e.at(path.to_vec()))?;
+            let zv = json_to_zerx(first).map_err(|e| e.at(path.to_vec()))?;
             schema = schema.example(zv);
         }
     }
@@ -2664,7 +2733,7 @@ fn finish_import_node(
         if IMPORT_HANDLED.contains(&key.as_str()) || assertion_applicability(key).is_some() {
             continue;
         }
-        let zv = ZerxValue::from_serialize(val).map_err(|e| e.at(path.to_vec()))?;
+        let zv = json_to_zerx(val).map_err(|e| e.at(path.to_vec()))?;
         schema = schema.meta(key.clone(), zv);
     }
 
@@ -2815,6 +2884,251 @@ mod tests {
     use crate::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    // Float bits captured from the feature-off Value -> from_serialize baseline.
+    fn embedded_number_cases() -> Vec<(&'static str, ZerxValue)> {
+        vec![
+            ("0", ZerxValue::U64(0)),
+            ("1", ZerxValue::U64(1)),
+            ("-1", ZerxValue::I64(-1)),
+            // Value parsing loses bare -0 only in the isolated AP graph.
+            (
+                "-0",
+                if env!("CARGO_PKG_NAME") == "zerx" {
+                    ZerxValue::F64(-0.0)
+                } else {
+                    ZerxValue::U64(0)
+                },
+            ),
+            ("1.0", ZerxValue::F64(f64::from_bits(0x3ff0000000000000))),
+            ("1e0", ZerxValue::F64(f64::from_bits(0x3ff0000000000000))),
+            ("-0.0", ZerxValue::F64(f64::from_bits(0x8000000000000000))),
+            ("-0e0", ZerxValue::F64(f64::from_bits(0x8000000000000000))),
+            ("0.125", ZerxValue::F64(f64::from_bits(0x3fc0000000000000))),
+            ("18446744073709551615", ZerxValue::U64(u64::MAX)),
+            ("-9223372036854775808", ZerxValue::I64(i64::MIN)),
+            (
+                "18446744073709551616",
+                ZerxValue::F64(f64::from_bits(0x43f0000000000000)),
+            ),
+            (
+                "-9223372036854775809",
+                ZerxValue::F64(f64::from_bits(0xc3e0000000000000)),
+            ),
+            (
+                "1.2345678901234567",
+                ZerxValue::F64(f64::from_bits(0x3ff3c0ca428c59fb)),
+            ),
+            (
+                "1.2345678901234568",
+                ZerxValue::F64(f64::from_bits(0x3ff3c0ca428c59fb)),
+            ),
+            ("5e-324", ZerxValue::F64(f64::from_bits(1))),
+            (
+                "2.2250738585072014e-308",
+                ZerxValue::F64(f64::from_bits(0x0010000000000000)),
+            ),
+            (
+                "1.7976931348623157e308",
+                ZerxValue::F64(f64::from_bits(0x7fefffffffffffff)),
+            ),
+        ]
+    }
+
+    fn assert_embedded_value(actual: &ZerxValue, expected: &ZerxValue) {
+        match (actual, expected) {
+            (ZerxValue::F64(a), ZerxValue::F64(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+            (ZerxValue::Array(a), ZerxValue::Array(b)) => {
+                assert_eq!(a.len(), b.len());
+                for (a, b) in a.iter().zip(b) {
+                    assert_embedded_value(a, b);
+                }
+            }
+            (ZerxValue::Object(a), ZerxValue::Object(b)) => {
+                assert_eq!(a.len(), b.len());
+                for (key, b) in b.iter() {
+                    assert_embedded_value(a.get(key).unwrap(), b);
+                }
+            }
+            (ZerxValue::U64(a), ZerxValue::U64(b)) => assert_eq!(a, b),
+            (ZerxValue::I64(a), ZerxValue::I64(b)) => assert_eq!(a, b),
+            (ZerxValue::Null, ZerxValue::Null) => {}
+            (ZerxValue::Bool(a), ZerxValue::Bool(b)) => assert_eq!(a, b),
+            (ZerxValue::String(a), ZerxValue::String(b)) => assert_eq!(a, b),
+            _ => panic!("variant mismatch: {actual:?} != {expected:?}"),
+        }
+    }
+
+    fn check_embedded_schema(schema: &Schema, keyword: &str, expected: &ZerxValue) {
+        let actual = match keyword {
+            "default" => schema.modifiers.default.as_ref().unwrap(),
+            "examples" => schema.modifiers.example.as_ref().unwrap(),
+            "x-meta" => schema.modifiers.meta.get("x-meta").unwrap(),
+            "const" => match &schema.kind {
+                SchemaKind::Literal(value) => value,
+                _ => panic!("expected literal"),
+            },
+            "enum" => match &schema.kind {
+                SchemaKind::Union(variants) => match &variants[0].kind {
+                    SchemaKind::Literal(value) => value,
+                    _ => panic!("expected enum literal"),
+                },
+                _ => panic!("expected enum union"),
+            },
+            _ => unreachable!(),
+        };
+        assert_embedded_value(actual, expected);
+    }
+
+    #[test]
+    fn import_embedded_number_feature_probe() {
+        let expected = env!("CARGO_PKG_NAME") == "zerx-json-schema-arbitrary-precision-tests";
+        assert_eq!(json_numbers_have_arbitrary_precision(), expected);
+    }
+
+    #[test]
+    fn import_embedded_private_number_key_stays_object() {
+        // Supply an actual JSON Object at the importer boundary, not a Number
+        // emitted through serde_json's feature-dependent serialization protocol.
+        let mut object = serde_json::Map::new();
+        object.insert("$serde_json::private::Number".into(), "123".into());
+        let mut expected = crate::Map::new();
+        expected.insert(
+            "$serde_json::private::Number",
+            ZerxValue::String("123".into()),
+        );
+        for keyword in ["default", "const", "enum", "examples", "x-meta"] {
+            let value = serde_json::Value::Object(object.clone());
+            let mut document = serde_json::Map::new();
+            document.insert(
+                keyword.into(),
+                if matches!(keyword, "enum" | "examples") {
+                    serde_json::Value::Array(vec![value])
+                } else {
+                    value
+                },
+            );
+            let schema = from_json_schema(&serde_json::Value::Object(document)).unwrap();
+            check_embedded_schema(&schema, keyword, &ZerxValue::Object(expected.clone()));
+        }
+    }
+
+    #[test]
+    fn import_embedded_numbers_all_keywords_and_nesting() {
+        for (lexeme, number) in embedded_number_cases() {
+            for nested in [false, true] {
+                let (json, expected) = if nested {
+                    let mut map = crate::Map::new();
+                    map.insert("n", ZerxValue::Array(vec![number.clone()]));
+                    (
+                        format!(r#"[{{"n":[{lexeme}]}},null,true,"text"]"#),
+                        ZerxValue::Array(vec![
+                            ZerxValue::Object(map),
+                            ZerxValue::Null,
+                            ZerxValue::Bool(true),
+                            ZerxValue::String("text".into()),
+                        ]),
+                    )
+                } else {
+                    (lexeme.to_string(), number.clone())
+                };
+                for keyword in ["default", "const", "enum", "examples", "x-meta"] {
+                    let value = if matches!(keyword, "enum" | "examples") {
+                        format!("[{json}]")
+                    } else {
+                        json.clone()
+                    };
+                    let document = format!(r#"{{"{keyword}":{value}}}"#);
+                    let parsed = serde_json::from_str(&document).unwrap();
+                    let schema = from_json_schema(&parsed).unwrap();
+                    check_embedded_schema(&schema, keyword, &expected);
+
+                    // The same annotations/literals on a schema below both
+                    // an object property and array items follow the same path.
+                    let document = format!(
+                        r#"{{"type":"object","properties":{{"items":{{"type":"array","items":{document}}}}}}}"#
+                    );
+                    let parsed = serde_json::from_str(&document).unwrap();
+                    let schema = from_json_schema(&parsed).unwrap();
+                    let SchemaKind::Object(body) = &schema.kind else {
+                        panic!("object")
+                    };
+                    let SchemaKind::Array(item) = &body.shape[0].1.kind else {
+                        panic!("array")
+                    };
+                    check_embedded_schema(item, keyword, &expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn import_embedded_number_enum_intersection_and_unique_items() {
+        let document = serde_json::from_str(r#"{"enum":[1.0,2],"const":1e0}"#).unwrap();
+        let schema = from_json_schema(&document).unwrap();
+        check_embedded_schema(&schema, "const", &ZerxValue::F64(1.0));
+        let document = serde_json::from_str(r#"{"const":[1,1.0],"uniqueItems":true}"#).unwrap();
+        assert_eq!(
+            from_json_schema(&document).unwrap_err().code,
+            ErrorCode::IMPORT_UNSUPPORTED
+        );
+    }
+
+    #[test]
+    fn import_embedded_value_depth_boundary_and_paths() {
+        on_2mb_thread(|| {
+            for keyword in ["default", "const", "enum", "examples", "x-meta"] {
+                for depth in [MAX_PARSE_DEPTH, MAX_PARSE_DEPTH + 1] {
+                    let mut node = serde_json::Map::new();
+                    let value = deep_json_arrays(depth);
+                    node.insert(
+                        keyword.into(),
+                        if matches!(keyword, "enum" | "examples") {
+                            serde_json::Value::Array(vec![value])
+                        } else {
+                            value
+                        },
+                    );
+                    let mut properties = serde_json::Map::new();
+                    properties.insert("field".into(), serde_json::Value::Object(node));
+                    let mut root = serde_json::Map::new();
+                    root.insert("type".into(), "object".into());
+                    root.insert("properties".into(), serde_json::Value::Object(properties));
+                    let result = from_json_schema(&serde_json::Value::Object(root));
+                    if depth == MAX_PARSE_DEPTH {
+                        assert!(result.is_ok(), "{keyword}: {result:?}");
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+                        assert_eq!(error.path, vec!["properties", "field"]);
+                        assert_eq!(
+                            error.message,
+                            format!(
+                                "input value nesting exceeds maximum depth of {MAX_PARSE_DEPTH}"
+                            )
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn import_embedded_lua_missing_defaulted_field_gets_default() {
+        // Imported counterpart of lua::tests::missing_defaulted_field_gets_default.
+        let document = serde_json::from_str(
+            r#"{"type":"object","properties":{"x":{"type":"number","default":99}}}"#,
+        )
+        .unwrap();
+        let schema = from_json_schema(&document).unwrap();
+        let actual = schema
+            .validate_lua(&crate::LuaValue::Table(crate::LuaTable::default()))
+            .unwrap();
+        let mut expected = crate::Map::new();
+        expected.insert("x", ZerxValue::U64(99));
+        assert_embedded_value(&actual, &ZerxValue::Object(expected));
+    }
 
     fn js(schema: &Schema) -> serde_json::Value {
         schema.to_json_schema()

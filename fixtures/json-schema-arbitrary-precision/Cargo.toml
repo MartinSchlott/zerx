@@ -1,0 +1,20 @@
+[package]
+name = "zerx-json-schema-arbitrary-precision-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# A separate resolution graph exercises private importer state in the actual
+# production source without enabling arbitrary_precision in the root package.
+[workspace]
+
+[lib]
+path = "../../src/lib.rs"
+
+[features]
+lua = []
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.150", features = ["arbitrary_precision"] }
+regex = "1"

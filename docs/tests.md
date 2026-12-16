@@ -10,11 +10,12 @@ pre-commit / final-validation gate — run it before considering any change done
 ## Usage
 
 ```
-scripts/verify all                  # fmt, lint, test (both variants), api
+scripts/verify all                  # fmt, lint, test (both variants), import-ap, api
 scripts/verify fmt
 scripts/verify lint
 scripts/verify test [FILTER]        # all-features variant
 scripts/verify test core [FILTER]   # feature-off variant
+scripts/verify import-ap            # isolated arbitrary_precision importer tests
 scripts/verify api [FILTER]
 scripts/verify --help
 ```
@@ -80,12 +81,13 @@ before removal.
 
 | Gate | Command | Covers | Excludes | Cold / warm | When |
 |---|---|---|---|---|---|
-| `fmt` | `scripts/verify fmt` | `cargo fmt --all -- --check` with default rustfmt settings; any diff fails | everything but layout | <1 s | before commit, `all`; invalidated by any `.rs` change |
-| `lint` | `scripts/verify lint` | clippy over lib + tests, all features, warnings are errors | run-time behaviour | ~3 s / <1 s | inner loop, `all` |
+| `fmt` | `scripts/verify fmt` | rustfmt checks for the root and isolated importer fixture; any diff fails | everything but layout | <1 s | before commit, `all`; invalidated by any `.rs` change |
+| `lint` | `scripts/verify lint` | clippy over root and importer fixture lib + tests, all features, warnings are errors | run-time behaviour | ~3 s / <1 s | inner loop, `all` |
 | `test` | `scripts/verify test` | all in-module tests with `lua` enabled | doctests, feature-off compile | ~7 s / <1 s | inner loop, `all` |
 | `test core` | `scripts/verify test core` | all in-module tests with `lua` disabled — proves the feature-off configuration compiles and passes | the `lua`-gated tests | cold cost close to `test`'s / <1 s warm | `all`, and any plan touching `#[cfg(feature = "lua")]` |
+| `import-ap` | `scripts/verify import-ap` | embedded JSON importer tests with `serde_json/arbitrary_precision` enabled in an isolated fixture, including Lua | generic payload serialization/validation under that feature | cold cost close to `test`'s / <1 s warm | `all`, importer changes |
 | `api` | `scripts/verify api` | the `compile_fail` doctests — public builder types reject foreign methods | run-time behaviour | ~1 s / <1 s | `all`, and any plan changing the public API surface |
-| *(all)* | `scripts/verify all` | the five rows above, once each | — | ~15 s / ~2 s | pre-commit, final validation |
+| *(all)* | `scripts/verify all` | the six rows above, once each | — | ~15 s / ~2 s | pre-commit, final validation |
 
 `fmt` builds nothing, but like every gate it resolves the target directory, takes the lock and
 writes its log; on failure it lists the files rustfmt would change. Apply formatting with `cargo fmt --all` as its own change, not mixed into a functional
@@ -97,8 +99,22 @@ pass.
 
 ## Test inventory by area
 
-zerx keeps tests in-module (`#[cfg(test)] mod tests`) inside the file they test; there is no
-`tests/` integration directory.
+zerx keeps tests in-module (`#[cfg(test)] mod tests`) inside the file they test. The isolated
+`fixtures/json-schema-arbitrary-precision` package compiles the same production `src/lib.rs`
+as its library target, so the shared `json_schema::tests::import_embedded_` tests can inspect
+private stored variants without adding a public API or production feature. Its own `[workspace]`
+and lockfile keep `arbitrary_precision` out of the root dependency graph; both lockfiles pin the
+same dependency versions. The fixture runs only the importer tests, since generic payload
+serialization under `arbitrary_precision` is a separate open bug. Its integration test confirms
+the feature is actually enabled, checks numeric overflow refusal, preserves a retained `-0`
+lexeme and pins the upstream bare-`-0` sign-loss limitation. The shared probe test asserts
+the resolved feature state in each configuration. `import-ap` uses a separate
+`<target>/verify/import-ap` build cache.
+
+The shared importer tests compare integer variants and captured feature-off float bits, including
+signed floating zero, in defaults, const, enum, examples and meta, at root and nested schema/value
+positions. They also cover enum intersection, uniqueness, value-depth/error-path boundaries and
+the imported counterpart of the existing Lua missing-default case.
 
 | Area | Boundary | Concern | Perspectives |
 |---|---|---|---|
@@ -108,6 +124,7 @@ zerx keeps tests in-module (`#[cfg(test)] mod tests`) inside the file they test;
 | `types` | unit | `types` | per-type happy & sad paths, validator boundaries (incl. `unique_items`), special-type composition, builder-value depth bound |
 | `ecma_regex` | unit | `types` | ECMA-262 dialect conformance, intersection semantics, refusal classification, nesting bound |
 | `json_schema` | unit | `json-schema` | export/import round-trip, draft 2020-12 conformance, `$defs`/`$ref`, `strip_unknown`, `uniqueItems`, document depth bound, error paths |
+| importer feature fixture | integration / feature contract | `json-schema` | actual `arbitrary_precision` activation, unrepresentable numeric lexeme refusal |
 | `policy` | unit | `policy` | pipeline composition, transform ordering, `sql` rewrites, deref, document depth bound, error propagation |
 | `error` | unit | `errors` | code taxonomy, path aggregation, JSON shape, `std::error::Error` propagation |
 | `lua` (feature-gated) | unit | `lua` | schema-directed validation, error precedence, feature contract |
@@ -119,8 +136,9 @@ Name the boundary (unit / compile-time) and the perspective (happy path, failure
 boundary, round-trip, conformance, feature contract) the new test covers. If both are already
 covered for that area, extend the existing `mod tests` block in the owning module; otherwise
 state in the plan why a new suite is needed. Duplicating an already-covered boundary+perspective
-combination is a Reviewer quality finding, not rigor. zerx has no `tests/` directory — a plan
-that wants one justifies it.
+combination is a Reviewer quality finding, not rigor. The root package has no `tests/` directory;
+a new integration suite needs a distinct boundary or perspective, as the isolated importer
+feature fixture does.
 
 ## Targeted runs and logs
 
