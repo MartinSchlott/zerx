@@ -19,13 +19,6 @@ severity: minor
 
 serde_json with `arbitrary_precision` normalises a parsed bare JSON `-0` to lexeme `0` before zerx sees the Value. Importer and payload therefore return `U64(0)`; feature-off parsing returns `F64(-0.0)`. Zerx cannot reconstruct the lost sign. Retained `-0`, `-0.0` and `-0e0` preserve negative floating zero. The isolated fixture pins this upstream limitation; it remains open after 3.2.6.
 
-### Upstream feature-off JSON text parser can round to a neighboring float
-
-id: {new}
-severity: minor
-
-For JSON text `2.291712365432881e-9`, serde_json's default feature-off parser stores bits `0x3e23af875e8f644d`, whereas correctly rounded decoding yields `0x3e23af875e8f644c`. Zerx preserves feature-off native bits; under arbitrary_precision, 3.2.6 decodes retained lexemes with std parsing. Importer and payload agree within each graph, and `Number::from_f64` roundtrips exactly in both. Source-independent JSON-text bit parity is not promised. The upstream default-parser limitation remains open; 3.2.6 does not fix serde_json.
-
 ### Importer accepts unchecked noncanonical integer lexemes
 
 id: {new}
@@ -73,6 +66,13 @@ id: zrx9bug0col0done00000001
 
 Resolved and verified.
 
+### Upstream feature-off JSON text parser can round to a neighboring float
+
+id: {new}
+severity: minor
+
+Fixed in 3.2.7 by enabling `serde_json/float_roundtrip` in both dependency graphs. Hard JSON text lexemes, including `2.291712365432881e-9`, now match correctly rounded std parsing through embedded import and payload validation. Constructed float bits remain preserved. Caller-built or previously misparsed Values and the upstream bare-negative-zero limitation remain outside the text-parsing guarantee.
+
 ### serde_json `arbitrary_precision` payload numbers validate as objects
 
 id: {new}
@@ -80,7 +80,7 @@ severity: major
 
 Fixed in 3.2.6: `ZerxValue::from_serialize` recognizes serde_json's exact reserved number struct, so numeric `serde_json::Value` payloads validate against numeric, nullable, const, enum and default schemas. Ordinary maps and nonmatching structs retain their semantics; malformed confirmed protocols fail explicitly. Numeric wrappers do not consume container depth.
 
-The importer half was fixed in 3.2.5. Importer and payload now share correctly rounded retained-lexeme conversion. Both feature graphs, constructed float bits and depth boundaries pass the canonical verification gate. The separate upstream bare-negative-zero and feature-off text-parser limitations remain open above.
+The importer half was fixed in 3.2.5. Importer and payload now share correctly rounded retained-lexeme conversion. Both feature graphs, constructed float bits and depth boundaries pass the canonical verification gate. The upstream bare-negative-zero limitation remains open above; the feature-off text-parser limitation was resolved in 3.2.7.
 
 <!-- markdown-kanban
 # Writers use id: {new} for new boards, columns, and cards.

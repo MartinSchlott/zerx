@@ -2898,23 +2898,11 @@ mod tests {
             ),
             (
                 "2.291712365432881e-9",
-                ZerxValue::F64(f64::from_bits(
-                    if crate::numeric::json_numbers_have_arbitrary_precision() {
-                        0x3e23af875e8f644c
-                    } else {
-                        0x3e23af875e8f644d
-                    },
-                )),
+                ZerxValue::F64(f64::from_bits(0x3e23af875e8f644c)),
             ),
             (
                 "-2.291712365432881e-9",
-                ZerxValue::F64(f64::from_bits(
-                    if crate::numeric::json_numbers_have_arbitrary_precision() {
-                        0xbe23af875e8f644c
-                    } else {
-                        0xbe23af875e8f644d
-                    },
-                )),
+                ZerxValue::F64(f64::from_bits(0xbe23af875e8f644c)),
             ),
         ]
     }
@@ -2965,36 +2953,31 @@ mod tests {
     }
 
     #[test]
-    fn import_embedded_counterexample_float_lexemes_match_payload_per_graph() {
-        let arbitrary_precision = crate::numeric::json_numbers_have_arbitrary_precision();
-        let cases = [
-            (
-                "2.291712365432881e-9",
-                if arbitrary_precision {
-                    0x3e23af875e8f644c
-                } else {
-                    0x3e23af875e8f644d
-                },
-            ),
-            (
-                "-2.291712365432881e-9",
-                if arbitrary_precision {
-                    0xbe23af875e8f644c
-                } else {
-                    0xbe23af875e8f644d
-                },
-            ),
+    fn import_embedded_hard_float_text_matches_std_and_payload() {
+        let lexemes = [
+            "2.291712365432881e-9",
+            "-2.291712365432881e-9",
+            "1.2345678901234567",
+            "1.2345678901234568",
+            "5e-324",
+            "2.2250738585072014e-308",
+            "1.7976931348623157e308",
         ];
-        for (lexeme, bits) in cases {
+        let payload_schema: Schema = number().into();
+        for lexeme in lexemes {
+            let expected = ZerxValue::F64(lexeme.parse::<f64>().unwrap());
+            for keyword in ["default", "const", "enum"] {
+                let text = if keyword == "enum" {
+                    format!("{{\"enum\":[{lexeme}]}}")
+                } else {
+                    format!("{{\"{keyword}\":{lexeme}}}")
+                };
+                let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let schema = from_json_schema(&document).unwrap();
+                check_embedded_schema(&schema, keyword, &expected);
+            }
             let parsed: serde_json::Value = serde_json::from_str(lexeme).unwrap();
-            let expected = ZerxValue::F64(f64::from_bits(bits));
-
-            let mut document = serde_json::Map::new();
-            document.insert("default".into(), parsed.clone());
-            let schema = from_json_schema(&serde_json::Value::Object(document)).unwrap();
-            check_embedded_schema(&schema, "default", &expected);
-
-            let payload = ZerxValue::from_serialize(&parsed).unwrap();
+            let payload = payload_schema.validate(&parsed).unwrap();
             assert_embedded_value(&payload, &expected);
         }
     }
@@ -3028,8 +3011,8 @@ mod tests {
         for bits in corpus_bits {
             let value = f64::from_bits(*bits);
             assert!(value.is_finite());
-            let number = serde_json::Number::from_f64(value).expect("finite number");
-            let json = serde_json::Value::Number(number);
+            let json_number = serde_json::Number::from_f64(value).expect("finite number");
+            let json = serde_json::Value::Number(json_number);
             let expected = ZerxValue::F64(f64::from_bits(*bits));
 
             let mut document = serde_json::Map::new();
@@ -3037,7 +3020,8 @@ mod tests {
             let schema = from_json_schema(&serde_json::Value::Object(document)).unwrap();
             check_embedded_schema(&schema, "default", &expected);
 
-            let payload = ZerxValue::from_serialize(&json).unwrap();
+            let payload_schema: Schema = number().into();
+            let payload = payload_schema.validate(&json).unwrap();
             assert_embedded_value(&payload, &expected);
         }
     }

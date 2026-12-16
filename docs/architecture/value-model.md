@@ -52,7 +52,8 @@ None.
 - Confirmed number wrappers MUST add no container depth and MUST still consume a serializer frame.
 - JSON numbers MUST use the same conversion rules in the payload bridge and importer: representable non-negative integers map to `U64`, negative integers to `I64`, fractions/exponents and wider integers to `F64`; retained negative zero MUST preserve its sign.
 - Feature-off native JSON floats MUST retain their bits; arbitrary-precision retained lexemes MUST decode through std parsing to correctly rounded finite `f64` values, preserving `Number::from_f64` input bits in both feature graphs.
-- Source-independent floating bit parity MUST NOT be promised: serde_json's default feature-off text parser can already hold a neighboring float before zerx receives the number.
+- Floating JSON text parsed through zerx's `serde_json` dependency MUST decode to correctly rounded `f64` bits in both feature graphs via `float_roundtrip`; importer and payload conversion MUST agree.
+- This text-parsing guarantee MUST NOT cover Values a caller built or misparsed before zerx received them, or the documented bare `-0` limitation.
 - Bare JSON `-0` parsed under `arbitrary_precision` MUST remain `U64(0)` because serde_json already lost its sign; feature-off parsed bare `-0` and retained negative-zero lexemes MUST remain negative floating zero.
 - `ZerxValue` MUST implement `Serialize`; the `Bytes` variant MUST serialise via `serialize_bytes` to preserve byte fidelity on byte-aware formats and MUST degrade to a number array on JSON.
 - Object entries MUST be stored and serialised in insertion order.

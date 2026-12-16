@@ -7,6 +7,7 @@ use serde::ser::{
     SerializeTupleStruct, SerializeTupleVariant,
 };
 use serde::{Serialize, Serializer};
+use std::{cell::Cell, rc::Rc};
 
 use crate::schema::MAX_PARSE_DEPTH;
 use crate::{ErrorCode, ZerxError};
@@ -517,17 +518,23 @@ impl Serializer for MapKeySerializer {
 
 // --- main Serializer ---
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ValueSerializer {
     /// Container levels already open on the path to this value.
     depth: usize,
     /// Nested serializer calls of any kind on this path, including wrappers.
     frame: usize,
+    /// Maximum serializer depth inside a deferred ordinary-struct candidate.
+    max_depth: Option<Rc<Cell<usize>>>,
 }
 
 impl ValueSerializer {
     fn root() -> Self {
-        ValueSerializer { depth: 0, frame: 0 }
+        ValueSerializer {
+            depth: 0,
+            frame: 0,
+            max_depth: None,
+        }
     }
 
     /// Open one container level and produce the template serializer for its
@@ -542,7 +549,14 @@ impl ValueSerializer {
         if frame > MAX_SERIALIZER_FRAMES {
             return Err(input_depth_error());
         }
-        Ok(ValueSerializer { depth, frame })
+        if let Some(max) = &self.max_depth {
+            max.set(max.get().max(depth));
+        }
+        Ok(ValueSerializer {
+            depth,
+            frame,
+            max_depth: self.max_depth,
+        })
     }
 
     /// Re-enter for a transparent wrapper: same value level, one more frame.
@@ -554,6 +568,7 @@ impl ValueSerializer {
         Ok(ValueSerializer {
             depth: self.depth,
             frame,
+            max_depth: self.max_depth,
         })
     }
 }
@@ -710,14 +725,16 @@ impl Serializer for ValueSerializer {
             // charges a serializer frame but no container level. The late
             // fallback in `CandidateStruct::end` restores the container charge
             // when the emitted shape turns out to be an ordinary struct.
+            let mut field = self.clone().nested()?;
+            field.max_depth = Some(Rc::new(Cell::new(self.depth)));
             return Ok(StructBuilder::Candidate(CandidateStruct {
                 parent_depth: self.depth,
                 map: Map::new(),
-                field: self.nested()?,
+                field,
+                parent_max_depth: self.max_depth,
                 emitted: 0,
                 first_key_matches: false,
                 first_payload_direct_str: false,
-                max_value_depth: 0,
             }));
         }
         Ok(StructBuilder::Ordinary(MapBuilder {
@@ -753,7 +770,7 @@ impl SerializeSeq for SeqBuilder {
     type Error = ZerxError;
 
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
-        self.items.push(value.serialize(self.field)?);
+        self.items.push(value.serialize(self.field.clone())?);
         Ok(())
     }
     fn end(self) -> Result<ZerxValue, ZerxError> {
@@ -766,7 +783,7 @@ impl SerializeTuple for SeqBuilder {
     type Error = ZerxError;
 
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
-        self.items.push(value.serialize(self.field)?);
+        self.items.push(value.serialize(self.field.clone())?);
         Ok(())
     }
     fn end(self) -> Result<ZerxValue, ZerxError> {
@@ -779,7 +796,7 @@ impl SerializeTupleStruct for SeqBuilder {
     type Error = ZerxError;
 
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
-        self.items.push(value.serialize(self.field)?);
+        self.items.push(value.serialize(self.field.clone())?);
         Ok(())
     }
     fn end(self) -> Result<ZerxValue, ZerxError> {
@@ -800,7 +817,7 @@ impl SerializeTupleVariant for TupleVariantBuilder {
     type Error = ZerxError;
 
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
-        self.items.push(value.serialize(self.field)?);
+        self.items.push(value.serialize(self.field.clone())?);
         Ok(())
     }
     fn end(self) -> Result<ZerxValue, ZerxError> {
@@ -833,7 +850,7 @@ impl SerializeMap for MapBuilder {
             .next_key
             .take()
             .ok_or_else(|| serde::ser::Error::custom("map value without preceding key"))?;
-        self.map.insert(key, value.serialize(self.field)?);
+        self.map.insert(key, value.serialize(self.field.clone())?);
         Ok(())
     }
     fn end(self) -> Result<ZerxValue, ZerxError> {
@@ -850,7 +867,7 @@ impl SerializeStruct for MapBuilder {
         key: &'static str,
         value: &T,
     ) -> Result<(), ZerxError> {
-        self.map.insert(key, value.serialize(self.field)?);
+        self.map.insert(key, value.serialize(self.field.clone())?);
         Ok(())
     }
     fn end(self) -> Result<ZerxValue, ZerxError> {
@@ -871,7 +888,7 @@ struct CandidateStruct {
     emitted: usize,
     first_key_matches: bool,
     first_payload_direct_str: bool,
-    max_value_depth: usize,
+    parent_max_depth: Option<Rc<Cell<usize>>>,
 }
 
 enum StructBuilder {
@@ -896,10 +913,8 @@ impl SerializeStruct for StructBuilder {
                 // Probe the single candidate field in one pass: the ordinary
                 // fallback reuses exactly this value, errors included.
                 let probing = value.serialize(ProbeSerializer {
-                    inner: candidate.field,
+                    inner: candidate.field.clone(),
                 })?;
-                let depth = value_depth(&probing.value);
-                candidate.max_value_depth = candidate.max_value_depth.max(depth);
                 if candidate.emitted == 0 {
                     candidate.first_key_matches = key == RESERVED_NUMBER_STRUCT;
                     candidate.first_payload_direct_str = probing.direct_str;
@@ -938,8 +953,15 @@ impl CandidateStruct {
         // Any other emitted shape is an ordinary struct: charge its container
         // and verify every emitted field value, including one later overwritten
         // by a duplicate key, against the normal depth bound.
-        if self.parent_depth + 1 + self.max_value_depth > MAX_PARSE_DEPTH {
+        // Enum variants charge one serializer level even when they emit two
+        // containers. Nested fallbacks propagate their deferred charges here.
+        let depth = self.field.max_depth.as_ref().unwrap().get() + 1;
+        debug_assert!(depth > self.parent_depth);
+        if depth > MAX_PARSE_DEPTH {
             return Err(input_depth_error());
+        }
+        if let Some(max) = self.parent_max_depth {
+            max.set(max.get().max(depth));
         }
         Ok(ZerxValue::Object(self.map))
     }
@@ -961,7 +983,7 @@ impl ProbingValue {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ProbeSerializer {
     inner: ValueSerializer,
 }
@@ -1263,7 +1285,7 @@ impl SerializeStructVariant for StructVariantBuilder {
         key: &'static str,
         value: &T,
     ) -> Result<(), ZerxError> {
-        self.map.insert(key, value.serialize(self.field)?);
+        self.map.insert(key, value.serialize(self.field.clone())?);
         Ok(())
     }
     fn end(self) -> Result<ZerxValue, ZerxError> {
@@ -2224,6 +2246,51 @@ mod tests {
         )));
         let error = ZerxValue::from_serialize(&fail).unwrap_err();
         assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+    }
+
+    #[test]
+    fn reserved_protocol_fallback_counts_enum_serializer_depth() {
+        #[derive(Serialize)]
+        enum Variant {
+            Tuple(Nest, bool),
+            Struct { value: Nest },
+        }
+        struct NearMiss(Variant);
+        impl Serialize for NearMiss {
+            fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+                let mut state = ser.serialize_struct(RESERVED_NUMBER_KEY, 1)?;
+                state.serialize_field("wrong", &self.0)?;
+                state.end()
+            }
+        }
+        for arrays in [98, 99] {
+            for variant in [
+                Variant::Tuple(nest_arrays(arrays, Nest::ProtocolNumber("1")), false),
+                Variant::Struct {
+                    value: nest_arrays(arrays, Nest::ProtocolNumber("1")),
+                },
+            ] {
+                let result = ZerxValue::from_serialize(&NearMiss(variant));
+                if arrays == 98 {
+                    // Struct + enum + arrays = 100 serializer levels, but the
+                    // enum contributes two containers to the output tree.
+                    assert_eq!(value_depth(&result.unwrap()), 101);
+                } else {
+                    assert_eq!(result.unwrap_err().code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+                }
+            }
+        }
+        // Deferred charges must also propagate through nested candidates.
+        let nested = Nest::NearMiss(Box::new(Nest::NearMiss(Box::new(nest_arrays(
+            98,
+            Nest::ProtocolNumber("1"),
+        )))));
+        assert!(ZerxValue::from_serialize(&nested).is_ok());
+        let too_deep = Nest::NearMiss(Box::new(nested));
+        assert_eq!(
+            ZerxValue::from_serialize(&too_deep).unwrap_err().code,
+            ErrorCode::PARSE_DEPTH_EXCEEDED
+        );
     }
 
     #[test]

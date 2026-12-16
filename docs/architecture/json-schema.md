@@ -44,7 +44,7 @@
 
 ### Profile `zerx-json-schema-import`
 
-- The profile `zerx-json-schema-import`, version `3.2.6`, MUST mean the import rules of this file as released in zerx 3.2.6, applied by `from_json_schema` with no policy and no strip disposition.
+- The profile `zerx-json-schema-import`, version `3.2.7`, MUST mean the import rules of this file as released in zerx 3.2.7, applied by `from_json_schema` with no policy and no strip disposition.
 - The profile identifier is a citation name and MUST NOT be used as a `$schema` URI.
 - A profile version MUST be the zerx release whose rules it names; a later release MUST NOT be assumed to implement a profile version until this section names that release.
 - A schema document conforms to the profile only when `from_json_schema` imports it without error; a document the import refuses is outside the profile, not partially supported.
@@ -183,7 +183,8 @@
 - The import document depth bound MUST lie above the depth of every document the import walk and the value bound admit.
 - Embedded JSON numbers MUST use the same integer classes in both feature graphs: representable non-negative integers map to unsigned values, negative integers to signed values; fractions, exponents and wider integers MUST map to floating values, preserving retained negative zero.
 - Feature-off native JSON floats MUST retain their bits; arbitrary-precision retained float lexemes MUST satisfy JSON number grammar and decode through std parsing to correctly rounded finite `f64`, preserving `Number::from_f64` input bits.
-- Source-independent floating bit parity MUST NOT be promised: serde_json's default feature-off text parser can already hold a neighboring float before import; importer and payload conversion MUST agree within each feature graph.
+- Floating JSON text parsed through zerx's `serde_json` dependency MUST decode to correctly rounded `f64` bits in both feature graphs via `float_roundtrip`; importer and payload conversion MUST agree.
+- This text-parsing guarantee MUST NOT cover Values a caller built or misparsed before zerx received them, or the documented bare `-0` limitation.
 - Under the upstream bare-negative-zero limitation, a bare JSON `-0` parsed by serde_json with `arbitrary_precision` MUST import as `U64(0)`: its lexeme is already `0` before import. Without that feature it MUST import as `F64(-0.0)`; retained negative-zero lexemes MUST preserve the sign.
 
 ### Import keyword→modifier mapping (inverse of export)

@@ -2,7 +2,7 @@
 
 **A Rust schema validator for data that isn't JSON-clean — buffers, Lua values, PostgreSQL JSONBs. Strict by default, serde-native, bidirectional JSON Schema. Schemas you assemble at runtime, not derive from types.**
 
-> **Status:** 3.2.6 — implemented and tested. The What/Why lives in [`docs/definition.md`](docs/definition.md), the binding design decisions in [`docs/decisions.md`](docs/decisions.md), the structure in [`docs/architecture/`](docs/architecture/).
+> **Status:** 3.2.7 — implemented and tested. The What/Why lives in [`docs/definition.md`](docs/definition.md), the binding design decisions in [`docs/decisions.md`](docs/decisions.md), the structure in [`docs/architecture/`](docs/architecture/).
 
 In Rust the type system and `serde` take *types* seriously, and that's where validation usually stops: derive a struct, parse into it, done. But plenty of real data never fits a clean struct — a binary buffer, a Lua table coming back from a sandboxed runtime, a PostgreSQL JSONB, a schema you only know at runtime. Zerx steps back: schema validation is useful even when the data isn't JSON-clean and the shape isn't known at compile time. A `zerx::buffer()` is a first-class citizen, and the schema itself is a **value** you build, clone, slice, and extend at runtime — not a type a macro derives. JSON Schema roundtrip still works, through format markers (`format: "buffer"`, `"record"`, `"json"`) that pure-JSON tools can ignore.
 
@@ -199,7 +199,7 @@ Consumers branch on `code` and `path`, never on message text.
 
 ## LLM Reference
 
-Zerx: a Rust runtime schema-validation library (3.2.6) built on `serde` + `serde_json` + `regex`, with an optional `lua` feature for schema-directed validation of Lua data. It is a conceptual port of Zex (TypeScript); the type catalogue, modifier set, JSON Schema marker conventions, Delta/Replace semantics, error model, and policy pipeline carry over. Normative docs: `docs/definition.md`, `docs/decisions.md`, `docs/architecture/`.
+Zerx: a Rust runtime schema-validation library (3.2.7) built on `serde` + `serde_json` + `regex`, with an optional `lua` feature for schema-directed validation of Lua data. It is a conceptual port of Zex (TypeScript); the type catalogue, modifier set, JSON Schema marker conventions, Delta/Replace semantics, error model, and policy pipeline carry over. Normative docs: `docs/definition.md`, `docs/decisions.md`, `docs/architecture/`.
 
 **Core model.** The schema is a runtime value (`zerx::Schema`), not a derived type — built via factory functions (`zerx::object`, `zerx::string`, …), composed, cloned, sliced (`omit`, `partial`), and extended. No type inference: validation returns a dynamic `ZerxValue`, a serde value over the full serde data model (including bytes), not the JSON projection. `ZerxValue` is `'static`, `Clone + PartialEq + Debug`, implements `Serialize`; `validate::<T: Serialize>` runs an internal serializer so any serde type validates without manual conversion. There is no host-opaque layer.
 
@@ -225,7 +225,7 @@ Zerx: a Rust runtime schema-validation library (3.2.6) built on `serde` + `serde
 
 **Error model.** `ZerxError { path: Vec<String>, code: ErrorCode, message: String, received: Option<String>, expected: Option<String>, inner_errors: Vec<ZerxError> }`, `Serialize` only (errors flow outward). `received`/`expected` are compact descriptor strings, never an embedded value. `ErrorCode` wraps a stable lowercase-snake string. Common codes: `unknown_property`, `required`, `type_mismatch`, `invalid_enum_value`, `invalid_literal`, `union_mismatch`, `invalid_discriminant`, `invalid_discriminated_union`, `string_too_short`, `string_too_long`, `pattern_invalid`, `pattern_mismatch`, `invalid_email`, `invalid_uuid`, `number_too_small`, `number_too_large`, `not_integer`, `array_too_short`, `array_too_long`, `tuple_length_mismatch`, `invalid_uri`, `invalid_url`, `refinement_failed`, `parse_depth_exceeded`, `lazy_reentrance`, `array_not_unique`, `one_of_ambiguous`, `import_unsupported`, `import_malformed`, `invalid_pointer`, `invalid_path`, `index_out_of_range`, `union_path_requires_instance`, `missing_parent`, `policy_unknown`, `serialization_failed`, `lua_invalid_key`, `lua_shape_mismatch`.
 
-**Runtime dependencies.** `serde` (with `derive`), `serde_json`, `regex` (full crate). The `lua` feature adds no dependency. No `serde_bytes`, no `mlua`.
+**Runtime dependencies.** `serde` (with `derive`), `serde_json` (with `float_roundtrip`), `regex` (full crate). The `lua` feature adds no dependency. No `serde_bytes`, no `mlua`.
 
 **Invariants — things that will bite you if you assume otherwise:**
 

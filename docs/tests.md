@@ -111,11 +111,13 @@ bare-`-0` sign loss and the preserved unchecked importer integer-grammar limitat
 the resolved feature state in each configuration. `import-ap` uses a separate
 `<target>/verify/import-ap` build cache.
 
-Shared tests compare integer variants and graph-specific float bits: native feature-off values
-retain their bits, while AP retained lexemes use correctly rounded std conversion. Constructed
-floats preserve input bits in both graphs; same-lexeme text cases explicitly pin the upstream
-feature-off parser divergence. Importer cases cover signed zero, defaults, const, enum, examples
-and meta at root and nested schema/value positions. They also cover enum intersection, uniqueness, value-depth/error-path boundaries and
+Shared tests compare integer variants and bit-identical correctly rounded floats in both graphs.
+Both dependency graphs enable `serde_json/float_roundtrip`; hard JSON text lexemes match std
+parsing through default, const and enum import and payload validation. Constructed floats
+preserve input bits in both graphs. Reserved-struct fallback tests count serializer levels,
+including tuple and struct enum variants, at the accepted/refused depth boundary. Importer
+cases cover signed zero, defaults, const, enum, examples and meta at root and nested schema/value
+positions. They also cover enum intersection, uniqueness, value-depth/error-path boundaries and
 the imported counterpart of the existing Lua missing-default case.
 
 | Area | Boundary | Concern | Perspectives |
