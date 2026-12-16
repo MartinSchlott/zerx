@@ -368,7 +368,7 @@ run_gate() {
     [ -n "$filter" ] && cmd+=("$filter")
     ;;
   import-ap)
-    cmd=(cargo test --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --lib --test import_embedded_feature --all-features import_embedded_)
+    cmd=(cargo test --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --lib --test import_embedded_feature --all-features)
     ;;
   api)
     cmd=(cargo test --doc --all-features)

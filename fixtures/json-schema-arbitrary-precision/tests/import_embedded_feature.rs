@@ -1,5 +1,5 @@
 use serde_json::{json, Number, Value};
-use zerx_json_schema_arbitrary_precision_tests::{from_json_schema, ErrorCode, ZerxValue};
+use zerx_json_schema_arbitrary_precision_tests::{from_json_schema, ErrorCode, Map, ZerxValue};
 
 #[test]
 fn import_embedded_arbitrary_precision_is_enabled_and_overflow_is_refused() {
@@ -7,11 +7,72 @@ fn import_embedded_arbitrary_precision_is_enabled_and_overflow_is_refused() {
     let document: Value = serde_json::from_str(r#"{"default":1e400}"#).unwrap();
     let error = from_json_schema(&document).unwrap_err();
     assert_eq!(error.code, ErrorCode::SERIALIZATION_FAILED);
-    // Payload serialization is deliberately outside this importer fix.
-    assert!(matches!(
+    assert_eq!(
         ZerxValue::from_serialize(&json!(1)).unwrap(),
-        ZerxValue::Object(_)
-    ));
+        ZerxValue::U64(1)
+    );
+    assert_eq!(
+        ZerxValue::from_serialize(&json!(-1)).unwrap(),
+        ZerxValue::I64(-1)
+    );
+    let ZerxValue::F64(float) = ZerxValue::from_serialize(&json!(1.5)).unwrap() else {
+        panic!("expected float");
+    };
+    assert_eq!(float.to_bits(), 1.5_f64.to_bits());
+}
+
+fn import_default(lexeme: &str) -> Result<(), ErrorCode> {
+    let mut document = serde_json::Map::new();
+    document.insert(
+        "default".into(),
+        Value::Number(Number::from_string_unchecked(lexeme.into())),
+    );
+    from_json_schema(&Value::Object(document))
+        .map(|_| ())
+        .map_err(|e| e.code)
+}
+
+fn defaulted_number_value(lexeme: &str) -> ZerxValue {
+    let mut field = serde_json::Map::new();
+    field.insert(
+        "default".into(),
+        Value::Number(Number::from_string_unchecked(lexeme.into())),
+    );
+    let mut properties = serde_json::Map::new();
+    properties.insert("n".into(), Value::Object(field));
+    let mut document = serde_json::Map::new();
+    document.insert("type".into(), "object".into());
+    document.insert("properties".into(), Value::Object(properties));
+    let schema = from_json_schema(&Value::Object(document)).unwrap();
+    let ZerxValue::Object(result) = schema.validate(&ZerxValue::Object(Map::new())).unwrap() else {
+        panic!("expected object");
+    };
+    result.get("n").cloned().expect("defaulted field")
+}
+
+#[test]
+fn import_embedded_unchecked_float_lexemes_are_refused() {
+    for lexeme in [
+        ".5", "1.", "+1.0", "NaN", "inf", "Infinity", "1e400", "-1e400",
+    ] {
+        assert_eq!(
+            import_default(lexeme),
+            Err(ErrorCode::SERIALIZATION_FAILED),
+            "importer lexeme {lexeme:?}"
+        );
+    }
+    let error =
+        ZerxValue::from_serialize(&Value::Number(Number::from_string_unchecked("NaN".into())))
+            .unwrap_err();
+    assert_eq!(error.code, ErrorCode::SERIALIZATION_FAILED);
+    assert!(error.message.contains("reserved number protocol"));
+}
+
+#[test]
+fn import_embedded_unchecked_integer_path_leniency_is_preserved() {
+    assert_eq!(defaulted_number_value("+1"), ZerxValue::U64(1));
+    assert_eq!(defaulted_number_value("007"), ZerxValue::U64(7));
+    assert_eq!(defaulted_number_value("-007"), ZerxValue::I64(-7));
 }
 
 #[test]

@@ -15,7 +15,7 @@ scripts/verify fmt
 scripts/verify lint
 scripts/verify test [FILTER]        # all-features variant
 scripts/verify test core [FILTER]   # feature-off variant
-scripts/verify import-ap            # isolated arbitrary_precision importer tests
+scripts/verify import-ap            # isolated arbitrary_precision importer and payload tests
 scripts/verify api [FILTER]
 scripts/verify --help
 ```
@@ -85,7 +85,7 @@ before removal.
 | `lint` | `scripts/verify lint` | clippy over root and importer fixture lib + tests, all features, warnings are errors | run-time behaviour | ~3 s / <1 s | inner loop, `all` |
 | `test` | `scripts/verify test` | all in-module tests with `lua` enabled | doctests, feature-off compile | ~7 s / <1 s | inner loop, `all` |
 | `test core` | `scripts/verify test core` | all in-module tests with `lua` disabled — proves the feature-off configuration compiles and passes | the `lua`-gated tests | cold cost close to `test`'s / <1 s warm | `all`, and any plan touching `#[cfg(feature = "lua")]` |
-| `import-ap` | `scripts/verify import-ap` | embedded JSON importer tests with `serde_json/arbitrary_precision` enabled in an isolated fixture, including Lua | generic payload serialization/validation under that feature | cold cost close to `test`'s / <1 s warm | `all`, importer changes |
+| `import-ap` | `scripts/verify import-ap` | full in-module suite with `serde_json/arbitrary_precision` enabled in an isolated fixture, including generic payloads and Lua, plus feature integration tests | root doctests | cold cost close to `test`'s / <1 s warm | `all`, importer changes |
 | `api` | `scripts/verify api` | the `compile_fail` doctests — public builder types reject foreign methods | run-time behaviour | ~1 s / <1 s | `all`, and any plan changing the public API surface |
 | *(all)* | `scripts/verify all` | the six rows above, once each | — | ~15 s / ~2 s | pre-commit, final validation |
 
@@ -101,30 +101,32 @@ pass.
 
 zerx keeps tests in-module (`#[cfg(test)] mod tests`) inside the file they test. The isolated
 `fixtures/json-schema-arbitrary-precision` package compiles the same production `src/lib.rs`
-as its library target, so the shared `json_schema::tests::import_embedded_` tests can inspect
-private stored variants without adding a public API or production feature. Its own `[workspace]`
+as its library target, so shared tests can inspect private stored variants without adding a
+public API or production feature. Its own `[workspace]`
 and lockfile keep `arbitrary_precision` out of the root dependency graph; both lockfiles pin the
-same dependency versions. The fixture runs only the importer tests, since generic payload
-serialization under `arbitrary_precision` is a separate open bug. Its integration test confirms
-the feature is actually enabled, checks numeric overflow refusal, preserves a retained `-0`
-lexeme and pins the upstream bare-`-0` sign-loss limitation. The shared probe test asserts
+same dependency versions. The fixture runs the full library suite, including generic payload
+serialization and validation, plus its feature integration tests. These confirm actual feature
+activation, numeric payload conversion, overflow/invalid float refusal, retained `-0`, upstream
+bare-`-0` sign loss and the preserved unchecked importer integer-grammar limitation. The shared probe test asserts
 the resolved feature state in each configuration. `import-ap` uses a separate
 `<target>/verify/import-ap` build cache.
 
-The shared importer tests compare integer variants and captured feature-off float bits, including
-signed floating zero, in defaults, const, enum, examples and meta, at root and nested schema/value
-positions. They also cover enum intersection, uniqueness, value-depth/error-path boundaries and
+Shared tests compare integer variants and graph-specific float bits: native feature-off values
+retain their bits, while AP retained lexemes use correctly rounded std conversion. Constructed
+floats preserve input bits in both graphs; same-lexeme text cases explicitly pin the upstream
+feature-off parser divergence. Importer cases cover signed zero, defaults, const, enum, examples
+and meta at root and nested schema/value positions. They also cover enum intersection, uniqueness, value-depth/error-path boundaries and
 the imported counterpart of the existing Lua missing-default case.
 
 | Area | Boundary | Concern | Perspectives |
 |---|---|---|---|
-| `value` | unit | `value-model` | serde bridge round-trip, type mapping, serialization failure modes, nesting and serializer-call bounds |
+| `value` | unit | `value-model` | serde bridge round-trip, type mapping, reserved number protocol and ordinary-struct fidelity, numeric rounding, serialization failures, nesting and serializer-call bounds |
 | `schema` | unit | `schema-core` | modifier composition, parse flow, lazy & cyclic schemas, `MAX_PARSE_DEPTH` boundary |
 | `delta` | unit | `schema-core` | `parse_delta` and `replace` happy path, partial-update semantics, failure modes |
 | `types` | unit | `types` | per-type happy & sad paths, validator boundaries (incl. `unique_items`), special-type composition, builder-value depth bound |
 | `ecma_regex` | unit | `types` | ECMA-262 dialect conformance, intersection semantics, refusal classification, nesting bound |
 | `json_schema` | unit | `json-schema` | export/import round-trip, draft 2020-12 conformance, `$defs`/`$ref`, `strip_unknown`, `uniqueItems`, document depth bound, error paths |
-| importer feature fixture | integration / feature contract | `json-schema` | actual `arbitrary_precision` activation, unrepresentable numeric lexeme refusal |
+| numeric feature fixture | integration / feature contract | `json-schema`, `value-model` | actual `arbitrary_precision` activation, numeric payloads, malformed/overflow refusal, upstream negative-zero and unchecked integer limitations |
 | `policy` | unit | `policy` | pipeline composition, transform ordering, `sql` rewrites, deref, document depth bound, error propagation |
 | `error` | unit | `errors` | code taxonomy, path aggregation, JSON shape, `std::error::Error` propagation |
 | `lua` (feature-gated) | unit | `lua` | schema-directed validation, error precedence, feature contract |

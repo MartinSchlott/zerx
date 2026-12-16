@@ -12,16 +12,26 @@ id: zrx9bug0col0open00000001
 
 Reported but not yet being worked on.
 
-### serde_json `arbitrary_precision` payload numbers validate as objects
+### Upstream bare negative zero loses its sign under arbitrary_precision
 
 id: {new}
-severity: major
+severity: minor
 
-When a build enables serde_json's `arbitrary_precision` feature (Cargo unifies it across the dependency graph), a `serde_json::Value` number serializes as the private struct `$serde_json::private::Number` holding the lexeme. `ZerxValue::from_serialize` and `validate` still turn payload numbers into an `Object`, so numeric schemas reject them with `type_mismatch`. This payload half remains open; generic serialization has not changed. Found in the Heron Lattice spec review.
+serde_json with `arbitrary_precision` normalises a parsed bare JSON `-0` to lexeme `0` before zerx sees the Value. Importer and payload therefore return `U64(0)`; feature-off parsing returns `F64(-0.0)`. Zerx cannot reconstruct the lost sign. Retained `-0`, `-0.0` and `-0e0` preserve negative floating zero. The isolated fixture pins this upstream limitation; it remains open after 3.2.6.
 
-The JSON Schema importer half is fixed in 3.2.5: defaults, const, enum members, examples and meta convert directly from JSON variants, including nested values, without Number serialization. Retained numeric lexemes follow the feature-off integer classes and floating conversion. Retained `-0`, `-0.0` and `-0e0` import as negative floating zero.
+### Upstream feature-off JSON text parser can round to a neighboring float
 
-**Upstream bare-negative-zero limitation (open):** serde_json with `arbitrary_precision` already normalises a bare JSON `-0` to lexeme `0` before zerx sees the `Value`, so it imports as `U64(0)`. Without that feature it imports as `F64(-0.0)`. The lost sign cannot be reconstructed at this boundary; the arbitrary-precision fixture pins this upstream behaviour.
+id: {new}
+severity: minor
+
+For JSON text `2.291712365432881e-9`, serde_json's default feature-off parser stores bits `0x3e23af875e8f644d`, whereas correctly rounded decoding yields `0x3e23af875e8f644c`. Zerx preserves feature-off native bits; under arbitrary_precision, 3.2.6 decodes retained lexemes with std parsing. Importer and payload agree within each graph, and `Number::from_f64` roundtrips exactly in both. Source-independent JSON-text bit parity is not promised. The upstream default-parser limitation remains open; 3.2.6 does not fix serde_json.
+
+### Importer accepts unchecked noncanonical integer lexemes
+
+id: {new}
+severity: minor
+
+Programmatic serde_json Numbers constructed with AP-only `Number::from_string_unchecked` can carry `+1`, `007` or `-007`. The importer's existing integer-classification path accepts them as `U64(1)`, `U64(7)` and `I64(-7)` before its strict float grammar gate. The payload protocol rejects these lexemes. This pre-existing importer leniency is preserved and pinned in the 3.2.6 AP fixture; correcting it is outside the payload fix.
 
 ### Colliding `pattern`/`format` validators export only the last
 
@@ -62,6 +72,15 @@ Being actively worked on.
 id: zrx9bug0col0done00000001
 
 Resolved and verified.
+
+### serde_json `arbitrary_precision` payload numbers validate as objects
+
+id: {new}
+severity: major
+
+Fixed in 3.2.6: `ZerxValue::from_serialize` recognizes serde_json's exact reserved number struct, so numeric `serde_json::Value` payloads validate against numeric, nullable, const, enum and default schemas. Ordinary maps and nonmatching structs retain their semantics; malformed confirmed protocols fail explicitly. Numeric wrappers do not consume container depth.
+
+The importer half was fixed in 3.2.5. Importer and payload now share correctly rounded retained-lexeme conversion. Both feature graphs, constructed float bits and depth boundaries pass the canonical verification gate. The separate upstream bare-negative-zero and feature-off text-parser limitations remain open above.
 
 <!-- markdown-kanban
 # Writers use id: {new} for new boards, columns, and cards.

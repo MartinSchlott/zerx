@@ -748,7 +748,7 @@ fn json_to_zerx(value: &serde_json::Value) -> Result<ZerxValue, ZerxError> {
             Value::Null => ZerxValue::Null,
             Value::Bool(v) => ZerxValue::Bool(*v),
             Value::String(v) => ZerxValue::String(v.clone()),
-            Value::Number(number) => json_number_to_zerx(number)?,
+            Value::Number(number) => crate::numeric::json_number_to_zerx(number)?,
             Value::Array(items) => ZerxValue::Array(
                 items
                     .iter()
@@ -764,42 +764,6 @@ fn json_to_zerx(value: &serde_json::Value) -> Result<ZerxValue, ZerxError> {
         })
     }
     convert(value, 0)
-}
-
-fn json_number_to_zerx(number: &serde_json::Number) -> Result<ZerxValue, ZerxError> {
-    let lexeme = number.to_string();
-    if !lexeme.contains(['.', 'e', 'E']) && lexeme != "-0" {
-        if lexeme.starts_with('-') {
-            if let Ok(v) = lexeme.parse::<i64>() {
-                return Ok(ZerxValue::I64(v));
-            }
-        } else if let Ok(v) = lexeme.parse::<u64>() {
-            return Ok(ZerxValue::U64(v));
-        }
-    }
-
-    // This documented constructor accepts out-of-range integers only with
-    // arbitrary_precision. Native floats must keep their stored bits; retained
-    // lexemes must use serde_json's typed numeric parser, whose rounding matches
-    // its feature-off Value parser (unlike str::parse::<f64>).
-    let float = if json_numbers_have_arbitrary_precision() {
-        serde_json::from_str::<f64>(&lexeme)
-            .map_err(|e| ZerxError::new(ErrorCode::SERIALIZATION_FAILED, e.to_string()))?
-    } else {
-        number.as_f64().ok_or_else(|| {
-            ZerxError::new(
-                ErrorCode::SERIALIZATION_FAILED,
-                "JSON number is not representable",
-            )
-        })?
-    };
-    Ok(ZerxValue::F64(float))
-}
-
-fn json_numbers_have_arbitrary_precision() -> bool {
-    // Probe resolved serde_json features without exposing a production switch.
-    static ARBITRARY_PRECISION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ARBITRARY_PRECISION.get_or_init(|| serde_json::Number::from_u128(u128::MAX).is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -2932,6 +2896,26 @@ mod tests {
                 "1.7976931348623157e308",
                 ZerxValue::F64(f64::from_bits(0x7fefffffffffffff)),
             ),
+            (
+                "2.291712365432881e-9",
+                ZerxValue::F64(f64::from_bits(
+                    if crate::numeric::json_numbers_have_arbitrary_precision() {
+                        0x3e23af875e8f644c
+                    } else {
+                        0x3e23af875e8f644d
+                    },
+                )),
+            ),
+            (
+                "-2.291712365432881e-9",
+                ZerxValue::F64(f64::from_bits(
+                    if crate::numeric::json_numbers_have_arbitrary_precision() {
+                        0xbe23af875e8f644c
+                    } else {
+                        0xbe23af875e8f644d
+                    },
+                )),
+            ),
         ]
     }
 
@@ -2981,9 +2965,144 @@ mod tests {
     }
 
     #[test]
+    fn import_embedded_counterexample_float_lexemes_match_payload_per_graph() {
+        let arbitrary_precision = crate::numeric::json_numbers_have_arbitrary_precision();
+        let cases = [
+            (
+                "2.291712365432881e-9",
+                if arbitrary_precision {
+                    0x3e23af875e8f644c
+                } else {
+                    0x3e23af875e8f644d
+                },
+            ),
+            (
+                "-2.291712365432881e-9",
+                if arbitrary_precision {
+                    0xbe23af875e8f644c
+                } else {
+                    0xbe23af875e8f644d
+                },
+            ),
+        ];
+        for (lexeme, bits) in cases {
+            let parsed: serde_json::Value = serde_json::from_str(lexeme).unwrap();
+            let expected = ZerxValue::F64(f64::from_bits(bits));
+
+            let mut document = serde_json::Map::new();
+            document.insert("default".into(), parsed.clone());
+            let schema = from_json_schema(&serde_json::Value::Object(document)).unwrap();
+            check_embedded_schema(&schema, "default", &expected);
+
+            let payload = ZerxValue::from_serialize(&parsed).unwrap();
+            assert_embedded_value(&payload, &expected);
+        }
+    }
+
+    #[test]
+    fn constructed_number_from_f64_bits_survive_importer_and_payload() {
+        let corpus_bits: &[u64] = &[
+            0x0000000000000000,
+            0x8000000000000000,
+            0x0000000000000001,
+            0x0000000000000002,
+            0x0008000000000000,
+            0x000fffffffffffff,
+            0x0010000000000000,
+            0x0010000000000001,
+            0x3ff0000000000000,
+            0x3fb999999999999a,
+            0xbfe8000000000000,
+            0x3e23af875e8f644b,
+            0x3e23af875e8f644c,
+            0x3e23af875e8f644d,
+            0xbe23af875e8f644c,
+            0xbe23af875e8f644d,
+            0x3ff3c0ca428c59fb,
+            0x3ff3c0ca428c59fc,
+            0x7feffffffffffffe,
+            0x7fefffffffffffff,
+            0xffefffffffffffff,
+            0x8000000000000001,
+        ];
+        for bits in corpus_bits {
+            let value = f64::from_bits(*bits);
+            assert!(value.is_finite());
+            let number = serde_json::Number::from_f64(value).expect("finite number");
+            let json = serde_json::Value::Number(number);
+            let expected = ZerxValue::F64(f64::from_bits(*bits));
+
+            let mut document = serde_json::Map::new();
+            document.insert("default".into(), json.clone());
+            let schema = from_json_schema(&serde_json::Value::Object(document)).unwrap();
+            check_embedded_schema(&schema, "default", &expected);
+
+            let payload = ZerxValue::from_serialize(&json).unwrap();
+            assert_embedded_value(&payload, &expected);
+        }
+    }
+
+    #[test]
+    fn validate_serde_json_value_through_schema_shapes() {
+        let number_schema: Schema = number().into();
+        assert!(number_schema.validate(&serde_json::json!(1)).is_ok());
+        assert!(number_schema.validate(&serde_json::json!(-2)).is_ok());
+        assert!(number_schema.validate(&serde_json::json!(1.5)).is_ok());
+        let err = number_schema.validate(&serde_json::json!("1")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
+        assert!(number_schema.validate(&serde_json::json!(true)).is_err());
+
+        let integer_schema: Schema = number().int().into();
+        assert!(integer_schema.validate(&serde_json::json!(1)).is_ok());
+        assert!(integer_schema.validate(&serde_json::json!(-2)).is_ok());
+        assert!(integer_schema.validate(&serde_json::json!(4.0)).is_ok());
+        assert!(integer_schema.validate(&serde_json::json!(2.5)).is_err());
+        assert!(integer_schema.validate(&serde_json::json!("1")).is_err());
+
+        let nullable_integer =
+            from_json_schema(&serde_json::json!({"type": ["integer", "null"]})).unwrap();
+        assert!(nullable_integer.validate(&serde_json::json!(1)).is_ok());
+        assert!(nullable_integer.validate(&serde_json::json!(null)).is_ok());
+        assert!(nullable_integer.validate(&serde_json::json!(1.5)).is_err());
+        assert!(nullable_integer.validate(&serde_json::json!("1")).is_err());
+
+        let const_schema = from_json_schema(&serde_json::json!({"const": 7})).unwrap();
+        assert!(const_schema.validate(&serde_json::json!(7)).is_ok());
+        assert!(const_schema.validate(&serde_json::json!(8)).is_err());
+
+        let enum_schema = from_json_schema(&serde_json::json!({"enum": [1, 2.5]})).unwrap();
+        assert!(enum_schema.validate(&serde_json::json!(1)).is_ok());
+        assert!(enum_schema.validate(&serde_json::json!(2.5)).is_ok());
+        assert!(enum_schema.validate(&serde_json::json!(3)).is_err());
+
+        let default_schema = from_json_schema(&serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "number", "default": 5}}
+        }))
+        .unwrap();
+        assert_eq!(
+            default_schema.validate(&serde_json::json!({})).unwrap(),
+            obj(&[("a", ZerxValue::U64(5))])
+        );
+        assert_eq!(
+            default_schema
+                .validate(&serde_json::json!({"a": 7}))
+                .unwrap(),
+            obj(&[("a", ZerxValue::U64(7))])
+        );
+        let err = default_schema
+            .validate(&serde_json::json!({"a": "x"}))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
+    }
+
+    #[test]
     fn import_embedded_number_feature_probe() {
         let expected = env!("CARGO_PKG_NAME") == "zerx-json-schema-arbitrary-precision-tests";
-        assert_eq!(json_numbers_have_arbitrary_precision(), expected);
+        assert_eq!(
+            crate::numeric::json_numbers_have_arbitrary_precision(),
+            expected
+        );
     }
 
     #[test]

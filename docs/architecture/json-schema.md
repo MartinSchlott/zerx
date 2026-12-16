@@ -44,7 +44,7 @@
 
 ### Profile `zerx-json-schema-import`
 
-- The profile `zerx-json-schema-import`, version `3.2.5`, MUST mean the import rules of this file as released in zerx 3.2.5, applied by `from_json_schema` with no policy and no strip disposition.
+- The profile `zerx-json-schema-import`, version `3.2.6`, MUST mean the import rules of this file as released in zerx 3.2.6, applied by `from_json_schema` with no policy and no strip disposition.
 - The profile identifier is a citation name and MUST NOT be used as a `$schema` URI.
 - A profile version MUST be the zerx release whose rules it names; a later release MUST NOT be assumed to implement a profile version until this section names that release.
 - A schema document conforms to the profile only when `from_json_schema` imports it without error; a document the import refuses is outside the profile, not partially supported.
@@ -181,7 +181,9 @@
 - The bound MUST take effect before the import exhausts a 2 MB thread stack, in debug as well as release builds.
 - Every import entry MUST refuse a raw document nested deeper than a fixed multiple of the parse-depth limit (400 JSON levels) with `IMPORT_UNSUPPORTED` before cloning, comparing or walking it, because a programmatically built `serde_json::Value` is not bounded by the JSON parser.
 - The import document depth bound MUST lie above the depth of every document the import walk and the value bound admit.
-- Embedded JSON numbers MUST convert by their retained lexeme class independently of serde_json features: non-negative integers to unsigned values, negative integers to signed values, fractions and exponents to floating values, with negative zero preserved and out-of-range integers using the baseline floating conversion.
+- Embedded JSON numbers MUST use the same integer classes in both feature graphs: representable non-negative integers map to unsigned values, negative integers to signed values; fractions, exponents and wider integers MUST map to floating values, preserving retained negative zero.
+- Feature-off native JSON floats MUST retain their bits; arbitrary-precision retained float lexemes MUST satisfy JSON number grammar and decode through std parsing to correctly rounded finite `f64`, preserving `Number::from_f64` input bits.
+- Source-independent floating bit parity MUST NOT be promised: serde_json's default feature-off text parser can already hold a neighboring float before import; importer and payload conversion MUST agree within each feature graph.
 - Under the upstream bare-negative-zero limitation, a bare JSON `-0` parsed by serde_json with `arbitrary_precision` MUST import as `U64(0)`: its lexeme is already `0` before import. Without that feature it MUST import as `F64(-0.0)`; retained negative-zero lexemes MUST preserve the sign.
 
 ### Import keyword→modifier mapping (inverse of export)

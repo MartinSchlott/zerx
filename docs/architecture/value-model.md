@@ -42,8 +42,18 @@ None.
 - zerx MUST NOT depend on `serde_bytes`; bytes fidelity via `serialize_bytes` is a documented caller-side contract.
 - Signed integers `i8..i64` MUST map to `I64`; `i128` MUST map to `I128`; unsigned `u8..u64` MUST map to `U64`; `u128` MUST map to `U128`; floats MUST map to `F64`; `char` MUST map to a one-character `String`.
 - `ZerxValue::from_serialize` MUST accept any `T: Serialize + ?Sized` and return `Result<ZerxValue, ZerxError>`; the `Bytes` variant MUST be produced when the source calls `serialize_bytes`.
-- `ZerxValue::from_serialize` MUST refuse input nested more than `MAX_PARSE_DEPTH` containers deep with `PARSE_DEPTH_EXCEEDED` before recursing further, counting each container; an enum variant's two output containers count as one level.
+- `ZerxValue::from_serialize` MUST refuse input nested more than `MAX_PARSE_DEPTH` containers deep with `PARSE_DEPTH_EXCEEDED`, counting each container; an enum variant's two output containers count as one level.
+- Container bounds MUST be checked before further recursion, except a reserved-number candidate MAY defer its own container charge until its shape is known; its children MUST remain depth/frame bounded, and ordinary fallback MUST check every emitted field value, including overwritten duplicates.
 - `ZerxValue::from_serialize` MUST bound the total of nested serializer calls, transparent wrappers (`Option`, newtype structs, newtype map keys) included, at three times `MAX_PARSE_DEPTH`, refusing beyond it with `PARSE_DEPTH_EXCEEDED`, because wrappers recurse without adding a value level.
+- The serde-in bridge MUST recognize the reserved serde_json number protocol only for a struct named `$serde_json::private::Number`, declaring one field and emitting exactly one field of that same name.
+- A confirmed protocol payload MUST emit `serialize_str` directly and contain a strict JSON number lexeme; malformed payloads MUST return `SERIALIZATION_FAILED` with an explicit reserved-number-protocol diagnostic.
+- Maps with the reserved key and structs with other names, keys or field counts MUST retain ordinary serialization results, ordering, duplicate handling and errors; probing MUST NOT reject an early field solely for failing the numeric probe.
+- A custom Rust type deliberately emitting the exact reserved protocol MUST be interpreted as a number; collision with serde_json's indistinguishable protocol is unavoidable.
+- Confirmed number wrappers MUST add no container depth and MUST still consume a serializer frame.
+- JSON numbers MUST use the same conversion rules in the payload bridge and importer: representable non-negative integers map to `U64`, negative integers to `I64`, fractions/exponents and wider integers to `F64`; retained negative zero MUST preserve its sign.
+- Feature-off native JSON floats MUST retain their bits; arbitrary-precision retained lexemes MUST decode through std parsing to correctly rounded finite `f64` values, preserving `Number::from_f64` input bits in both feature graphs.
+- Source-independent floating bit parity MUST NOT be promised: serde_json's default feature-off text parser can already hold a neighboring float before zerx receives the number.
+- Bare JSON `-0` parsed under `arbitrary_precision` MUST remain `U64(0)` because serde_json already lost its sign; feature-off parsed bare `-0` and retained negative-zero lexemes MUST remain negative floating zero.
 - `ZerxValue` MUST implement `Serialize`; the `Bytes` variant MUST serialise via `serialize_bytes` to preserve byte fidelity on byte-aware formats and MUST degrade to a number array on JSON.
 - Object entries MUST be stored and serialised in insertion order.
 - `Map::insert` MUST overwrite the existing value in place for a duplicate key and MUST preserve the insertion position of the first occurrence.

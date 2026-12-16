@@ -6,6 +6,7 @@ mod error;
 mod json_schema;
 #[cfg(feature = "lua")]
 pub mod lua;
+mod numeric;
 mod policy;
 mod schema;
 mod types;

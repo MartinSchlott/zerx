@@ -567,7 +567,7 @@ impl Serializer for ValueSerializer {
     type SerializeTupleStruct = SeqBuilder;
     type SerializeTupleVariant = TupleVariantBuilder;
     type SerializeMap = MapBuilder;
-    type SerializeStruct = MapBuilder;
+    type SerializeStruct = StructBuilder;
     type SerializeStructVariant = StructVariantBuilder;
 
     fn serialize_bool(self, v: bool) -> Result<ZerxValue, ZerxError> {
@@ -702,14 +702,29 @@ impl Serializer for ValueSerializer {
     }
     fn serialize_struct(
         self,
-        _name: &'static str,
-        _len: usize,
+        name: &'static str,
+        len: usize,
     ) -> Result<Self::SerializeStruct, ZerxError> {
-        Ok(MapBuilder {
+        if name == RESERVED_NUMBER_STRUCT && len == 1 {
+            // A confirmed reserved-number wrapper is a scalar value, so it
+            // charges a serializer frame but no container level. The late
+            // fallback in `CandidateStruct::end` restores the container charge
+            // when the emitted shape turns out to be an ordinary struct.
+            return Ok(StructBuilder::Candidate(CandidateStruct {
+                parent_depth: self.depth,
+                map: Map::new(),
+                field: self.nested()?,
+                emitted: 0,
+                first_key_matches: false,
+                first_payload_direct_str: false,
+                max_value_depth: 0,
+            }));
+        }
+        Ok(StructBuilder::Ordinary(MapBuilder {
             map: Map::new(),
             next_key: None,
             field: self.open_container()?,
-        })
+        }))
     }
     fn serialize_struct_variant(
         self,
@@ -840,6 +855,394 @@ impl SerializeStruct for MapBuilder {
     }
     fn end(self) -> Result<ZerxValue, ZerxError> {
         Ok(ZerxValue::Object(self.map))
+    }
+}
+
+// --- struct builder with reserved serde_json number protocol recognition ---
+
+const RESERVED_NUMBER_STRUCT: &str = "$serde_json::private::Number";
+
+struct CandidateStruct {
+    /// Container depth before the struct itself; the late ordinary fallback
+    /// adds the struct's own container charge here.
+    parent_depth: usize,
+    map: Map,
+    field: ValueSerializer,
+    emitted: usize,
+    first_key_matches: bool,
+    first_payload_direct_str: bool,
+    max_value_depth: usize,
+}
+
+enum StructBuilder {
+    Ordinary(MapBuilder),
+    Candidate(CandidateStruct),
+}
+
+impl SerializeStruct for StructBuilder {
+    type Ok = ZerxValue;
+    type Error = ZerxError;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), ZerxError> {
+        match self {
+            StructBuilder::Ordinary(builder) => {
+                SerializeStruct::serialize_field(builder, key, value)
+            }
+            StructBuilder::Candidate(candidate) => {
+                // Probe the single candidate field in one pass: the ordinary
+                // fallback reuses exactly this value, errors included.
+                let probing = value.serialize(ProbeSerializer {
+                    inner: candidate.field,
+                })?;
+                let depth = value_depth(&probing.value);
+                candidate.max_value_depth = candidate.max_value_depth.max(depth);
+                if candidate.emitted == 0 {
+                    candidate.first_key_matches = key == RESERVED_NUMBER_STRUCT;
+                    candidate.first_payload_direct_str = probing.direct_str;
+                }
+                candidate.map.insert(key, probing.value);
+                candidate.emitted += 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn end(self) -> Result<ZerxValue, ZerxError> {
+        match self {
+            StructBuilder::Ordinary(builder) => SerializeStruct::end(builder),
+            StructBuilder::Candidate(candidate) => candidate.end(),
+        }
+    }
+}
+
+impl CandidateStruct {
+    fn end(self) -> Result<ZerxValue, ZerxError> {
+        if self.emitted == 1 && self.first_key_matches {
+            if !self.first_payload_direct_str {
+                return Err(crate::numeric::reserved_number_non_string_error());
+            }
+            let mut entries = self.map.into_entries();
+            let (key, value) = entries
+                .pop()
+                .expect("candidate emitted one field and stored it");
+            debug_assert_eq!(key, RESERVED_NUMBER_STRUCT);
+            let ZerxValue::String(lexeme) = value else {
+                return Err(crate::numeric::reserved_number_non_string_error());
+            };
+            return crate::numeric::reserved_number_from_lexeme(&lexeme);
+        }
+        // Any other emitted shape is an ordinary struct: charge its container
+        // and verify every emitted field value, including one later overwritten
+        // by a duplicate key, against the normal depth bound.
+        if self.parent_depth + 1 + self.max_value_depth > MAX_PARSE_DEPTH {
+            return Err(input_depth_error());
+        }
+        Ok(ZerxValue::Object(self.map))
+    }
+}
+
+// --- direct-serialize_str probe for a candidate struct field ---
+
+struct ProbingValue {
+    value: ZerxValue,
+    direct_str: bool,
+}
+
+impl ProbingValue {
+    fn indirect(value: ZerxValue) -> Self {
+        ProbingValue {
+            value,
+            direct_str: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProbeSerializer {
+    inner: ValueSerializer,
+}
+
+struct SeqProbe {
+    inner: SeqBuilder,
+}
+
+impl SerializeSeq for SeqProbe {
+    type Ok = ProbingValue;
+    type Error = ZerxError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
+        SerializeSeq::serialize_element(&mut self.inner, value)
+    }
+    fn end(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(SerializeSeq::end(self.inner)?))
+    }
+}
+
+impl SerializeTuple for SeqProbe {
+    type Ok = ProbingValue;
+    type Error = ZerxError;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
+        SerializeTuple::serialize_element(&mut self.inner, value)
+    }
+    fn end(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(SerializeTuple::end(self.inner)?))
+    }
+}
+
+impl SerializeTupleStruct for SeqProbe {
+    type Ok = ProbingValue;
+    type Error = ZerxError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
+        SerializeTupleStruct::serialize_field(&mut self.inner, value)
+    }
+    fn end(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(SerializeTupleStruct::end(
+            self.inner,
+        )?))
+    }
+}
+
+struct TupleVariantProbe {
+    inner: TupleVariantBuilder,
+}
+
+impl SerializeTupleVariant for TupleVariantProbe {
+    type Ok = ProbingValue;
+    type Error = ZerxError;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
+        self.inner.serialize_field(value)
+    }
+    fn end(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.end()?))
+    }
+}
+
+struct MapProbe {
+    inner: MapBuilder,
+}
+
+impl SerializeMap for MapProbe {
+    type Ok = ProbingValue;
+    type Error = ZerxError;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), ZerxError> {
+        self.inner.serialize_key(key)
+    }
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), ZerxError> {
+        self.inner.serialize_value(value)
+    }
+    fn end(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(SerializeMap::end(self.inner)?))
+    }
+}
+
+struct StructProbe {
+    inner: StructBuilder,
+}
+
+impl SerializeStruct for StructProbe {
+    type Ok = ProbingValue;
+    type Error = ZerxError;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), ZerxError> {
+        SerializeStruct::serialize_field(&mut self.inner, key, value)
+    }
+    fn end(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(SerializeStruct::end(self.inner)?))
+    }
+}
+
+struct StructVariantProbe {
+    inner: StructVariantBuilder,
+}
+
+impl SerializeStructVariant for StructVariantProbe {
+    type Ok = ProbingValue;
+    type Error = ZerxError;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), ZerxError> {
+        self.inner.serialize_field(key, value)
+    }
+    fn end(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.end()?))
+    }
+}
+
+impl Serializer for ProbeSerializer {
+    type Ok = ProbingValue;
+    type Error = ZerxError;
+
+    type SerializeSeq = SeqProbe;
+    type SerializeTuple = SeqProbe;
+    type SerializeTupleStruct = SeqProbe;
+    type SerializeTupleVariant = TupleVariantProbe;
+    type SerializeMap = MapProbe;
+    type SerializeStruct = StructProbe;
+    type SerializeStructVariant = StructVariantProbe;
+
+    fn serialize_bool(self, v: bool) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_bool(v)?))
+    }
+    fn serialize_i8(self, v: i8) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_i8(v)?))
+    }
+    fn serialize_i16(self, v: i16) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_i16(v)?))
+    }
+    fn serialize_i32(self, v: i32) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_i32(v)?))
+    }
+    fn serialize_i64(self, v: i64) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_i64(v)?))
+    }
+    fn serialize_i128(self, v: i128) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_i128(v)?))
+    }
+    fn serialize_u8(self, v: u8) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_u8(v)?))
+    }
+    fn serialize_u16(self, v: u16) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_u16(v)?))
+    }
+    fn serialize_u32(self, v: u32) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_u32(v)?))
+    }
+    fn serialize_u64(self, v: u64) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_u64(v)?))
+    }
+    fn serialize_u128(self, v: u128) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_u128(v)?))
+    }
+    fn serialize_f32(self, v: f32) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_f32(v)?))
+    }
+    fn serialize_f64(self, v: f64) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_f64(v)?))
+    }
+    fn serialize_char(self, v: char) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_char(v)?))
+    }
+    fn serialize_str(self, v: &str) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue {
+            value: self.inner.serialize_str(v)?,
+            direct_str: true,
+        })
+    }
+    fn serialize_bytes(self, v: &[u8]) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_bytes(v)?))
+    }
+    fn serialize_none(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_none()?))
+    }
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_some(value)?))
+    }
+    fn serialize_unit(self) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_unit()?))
+    }
+    fn serialize_unit_struct(self, name: &'static str) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(
+            self.inner.serialize_unit_struct(name)?,
+        ))
+    }
+    fn serialize_unit_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+    ) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(self.inner.serialize_unit_variant(
+            name,
+            variant_index,
+            variant,
+        )?))
+    }
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        value: &T,
+    ) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(
+            self.inner.serialize_newtype_struct(name, value)?,
+        ))
+    }
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<ProbingValue, ZerxError> {
+        Ok(ProbingValue::indirect(
+            self.inner
+                .serialize_newtype_variant(name, variant_index, variant, value)?,
+        ))
+    }
+    fn serialize_seq(self, len: Option<usize>) -> Result<SeqProbe, ZerxError> {
+        Ok(SeqProbe {
+            inner: self.inner.serialize_seq(len)?,
+        })
+    }
+    fn serialize_tuple(self, len: usize) -> Result<SeqProbe, ZerxError> {
+        Ok(SeqProbe {
+            inner: self.inner.serialize_tuple(len)?,
+        })
+    }
+    fn serialize_tuple_struct(self, name: &'static str, len: usize) -> Result<SeqProbe, ZerxError> {
+        Ok(SeqProbe {
+            inner: self.inner.serialize_tuple_struct(name, len)?,
+        })
+    }
+    fn serialize_tuple_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<TupleVariantProbe, ZerxError> {
+        Ok(TupleVariantProbe {
+            inner: self
+                .inner
+                .serialize_tuple_variant(name, variant_index, variant, len)?,
+        })
+    }
+    fn serialize_map(self, len: Option<usize>) -> Result<MapProbe, ZerxError> {
+        Ok(MapProbe {
+            inner: self.inner.serialize_map(len)?,
+        })
+    }
+    fn serialize_struct(self, name: &'static str, len: usize) -> Result<StructProbe, ZerxError> {
+        Ok(StructProbe {
+            inner: self.inner.serialize_struct(name, len)?,
+        })
+    }
+    fn serialize_struct_variant(
+        self,
+        name: &'static str,
+        variant_index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<StructVariantProbe, ZerxError> {
+        Ok(StructVariantProbe {
+            inner: self
+                .inner
+                .serialize_struct_variant(name, variant_index, variant, len)?,
+        })
     }
 }
 
@@ -1385,5 +1788,518 @@ mod tests {
         take(ZerxValue::Bytes(vec![1]));
         take(ZerxValue::Array(vec![ZerxValue::Null]));
         take(ZerxValue::Object(m));
+    }
+
+    // ------------------------------------------------------------------
+    // Reserved serde_json Number protocol and numeric conversion
+    // ------------------------------------------------------------------
+
+    const RESERVED_NUMBER_KEY: &str = "$serde_json::private::Number";
+
+    #[derive(Clone)]
+    enum FieldValue {
+        Str(&'static str),
+        Char(char),
+        Int(i64),
+        Bool(bool),
+        NewtypeStr(&'static str),
+        Array(Vec<FieldValue>),
+        Map(Vec<(&'static str, FieldValue)>),
+        Bad,
+    }
+
+    impl Serialize for FieldValue {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            match self {
+                FieldValue::Str(s) => ser.serialize_str(s),
+                FieldValue::Char(c) => ser.serialize_char(*c),
+                FieldValue::Int(i) => ser.serialize_i64(*i),
+                FieldValue::Bool(b) => ser.serialize_bool(*b),
+                FieldValue::NewtypeStr(s) => ser.serialize_newtype_struct("Wrapped", s),
+                FieldValue::Array(items) => {
+                    use serde::ser::SerializeSeq;
+                    let mut seq = ser.serialize_seq(Some(items.len()))?;
+                    for item in items {
+                        seq.serialize_element(item)?;
+                    }
+                    seq.end()
+                }
+                FieldValue::Map(entries) => {
+                    use serde::ser::SerializeMap;
+                    let mut map = ser.serialize_map(Some(entries.len()))?;
+                    for (key, value) in entries {
+                        map.serialize_entry(key, value)?;
+                    }
+                    map.end()
+                }
+                FieldValue::Bad => Err(serde::ser::Error::custom("boom")),
+            }
+        }
+    }
+
+    struct RawStruct {
+        name: &'static str,
+        declared: usize,
+        fields: Vec<(&'static str, FieldValue)>,
+    }
+
+    impl Serialize for RawStruct {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeStruct;
+            let mut state = ser.serialize_struct(self.name, self.declared)?;
+            for (key, value) in &self.fields {
+                state.serialize_field(key, value)?;
+            }
+            state.end()
+        }
+    }
+
+    fn reserved(lexeme: &'static str) -> RawStruct {
+        RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 1,
+            fields: vec![(RESERVED_NUMBER_KEY, FieldValue::Str(lexeme))],
+        }
+    }
+
+    fn reserved_payload(payload: FieldValue) -> RawStruct {
+        RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 1,
+            fields: vec![(RESERVED_NUMBER_KEY, payload)],
+        }
+    }
+
+    fn object_of(entries: &[(&str, ZerxValue)]) -> ZerxValue {
+        let mut map = Map::new();
+        for (key, value) in entries {
+            map.insert(*key, value.clone());
+        }
+        ZerxValue::Object(map)
+    }
+
+    fn assert_value_bits(actual: &ZerxValue, expected: &ZerxValue) {
+        match (actual, expected) {
+            (ZerxValue::F64(a), ZerxValue::F64(b)) => {
+                assert_eq!(a.to_bits(), b.to_bits(), "float bits differ: {actual:?}")
+            }
+            _ => assert_eq!(actual, expected),
+        }
+    }
+
+    fn assert_reserved_error(result: Result<ZerxValue, ZerxError>, context: &str) {
+        let error = result.expect_err(context);
+        assert_eq!(error.code, ErrorCode::SERIALIZATION_FAILED, "{context}");
+        assert!(
+            error.message.contains("reserved number protocol")
+                && error.message.contains(RESERVED_NUMBER_KEY),
+            "{context}: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn reserved_number_protocol_converts_valid_lexemes() {
+        let cases: Vec<(&'static str, ZerxValue)> = vec![
+            ("0", ZerxValue::U64(0)),
+            ("1", ZerxValue::U64(1)),
+            ("-1", ZerxValue::I64(-1)),
+            ("18446744073709551615", ZerxValue::U64(u64::MAX)),
+            ("-9223372036854775808", ZerxValue::I64(i64::MIN)),
+            (
+                "18446744073709551616",
+                ZerxValue::F64(f64::from_bits(0x43f0000000000000)),
+            ),
+            (
+                "-9223372036854775809",
+                ZerxValue::F64(f64::from_bits(0xc3e0000000000000)),
+            ),
+            ("-0", ZerxValue::F64(f64::from_bits(0x8000000000000000))),
+            ("-0.0", ZerxValue::F64(f64::from_bits(0x8000000000000000))),
+            ("0.5", ZerxValue::F64(0.5)),
+            ("1e2", ZerxValue::F64(100.0)),
+            ("1E+2", ZerxValue::F64(100.0)),
+            (
+                "2.291712365432881e-9",
+                ZerxValue::F64(f64::from_bits(0x3e23af875e8f644c)),
+            ),
+            (
+                "1.2345678901234567",
+                ZerxValue::F64(f64::from_bits(0x3ff3c0ca428c59fb)),
+            ),
+            (
+                "1.2345678901234568",
+                ZerxValue::F64(f64::from_bits(0x3ff3c0ca428c59fb)),
+            ),
+            ("5e-324", ZerxValue::F64(f64::from_bits(1))),
+            (
+                "1.7976931348623157e308",
+                ZerxValue::F64(f64::from_bits(0x7fefffffffffffff)),
+            ),
+            ("1e-400", ZerxValue::F64(0.0)),
+        ];
+        for (lexeme, expected) in cases {
+            let actual = ZerxValue::from_serialize(&reserved(lexeme))
+                .unwrap_or_else(|e| panic!("{lexeme}: {e:?}"));
+            assert_value_bits(&actual, &expected);
+        }
+    }
+
+    #[test]
+    fn reserved_number_protocol_rejects_invalid_lexemes_and_payloads() {
+        for lexeme in [
+            "", " ", " 1", "1 ", "\t1", "1\n", "abc", "+1", "+1.0", "01", "00", "-01", ".5", "1.",
+            "1e", "1e+", "1e-", "-", "--1", "NaN", "nan", "inf", "Infinity", "-inf", "1_000",
+            "0x1", "1e400", "-1e400", "1e309", "1.5.2", "1 2", "1,2",
+        ] {
+            assert_reserved_error(
+                ZerxValue::from_serialize(&reserved(lexeme)),
+                &format!("lexeme {lexeme:?}"),
+            );
+        }
+
+        for payload in [
+            FieldValue::Char('1'),
+            FieldValue::Int(123),
+            FieldValue::Bool(true),
+            FieldValue::NewtypeStr("123"),
+            FieldValue::Array(vec![FieldValue::Str("1")]),
+            FieldValue::Map(vec![("k", FieldValue::Str("1"))]),
+        ] {
+            assert_reserved_error(
+                ZerxValue::from_serialize(&reserved_payload(payload)),
+                "non-string payload",
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_protocol_shapes_that_are_not_exact_keep_ordinary_semantics() {
+        // A map with the reserved key is always an object.
+        let map: std::collections::BTreeMap<&str, &str> =
+            [(RESERVED_NUMBER_KEY, "123")].into_iter().collect();
+        assert_eq!(
+            ZerxValue::from_serialize(&map).unwrap(),
+            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("123".into()))])
+        );
+
+        // Wrong struct name.
+        let wrong_name = RawStruct {
+            name: "$serde_json::private::NumberX",
+            declared: 1,
+            fields: vec![(RESERVED_NUMBER_KEY, FieldValue::Str("123"))],
+        };
+        assert_eq!(
+            ZerxValue::from_serialize(&wrong_name).unwrap(),
+            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("123".into()))])
+        );
+
+        // Wrong field key.
+        let wrong_key = RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 1,
+            fields: vec![("other", FieldValue::Str("123"))],
+        };
+        assert_eq!(
+            ZerxValue::from_serialize(&wrong_key).unwrap(),
+            object_of(&[("other", ZerxValue::String("123".into()))])
+        );
+
+        // Declared count two, one emitted field: ordinary object, not numeric.
+        let declared_two = RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 2,
+            fields: vec![(RESERVED_NUMBER_KEY, FieldValue::Str("123"))],
+        };
+        assert_eq!(
+            ZerxValue::from_serialize(&declared_two).unwrap(),
+            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("123".into()))])
+        );
+
+        // Declared one, no emitted field.
+        let missing = RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 1,
+            fields: Vec::new(),
+        };
+        assert_eq!(ZerxValue::from_serialize(&missing).unwrap(), object_of(&[]));
+
+        // Declared two, two emitted fields.
+        let two_fields = RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 2,
+            fields: vec![
+                (RESERVED_NUMBER_KEY, FieldValue::Str("123")),
+                ("x", FieldValue::Int(2)),
+            ],
+        };
+        assert_eq!(
+            ZerxValue::from_serialize(&two_fields).unwrap(),
+            object_of(&[
+                (RESERVED_NUMBER_KEY, ZerxValue::String("123".into())),
+                ("x", ZerxValue::I64(2)),
+            ])
+        );
+
+        // Declared one, duplicate reserved fields: ordinary last-write-wins map.
+        let duplicate = RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 1,
+            fields: vec![
+                (RESERVED_NUMBER_KEY, FieldValue::Str("123")),
+                (RESERVED_NUMBER_KEY, FieldValue::Str("456")),
+            ],
+        };
+        let actual = ZerxValue::from_serialize(&duplicate).unwrap();
+        assert_eq!(
+            actual,
+            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("456".into()))])
+        );
+
+        // An extra field makes a candidate ordinary even after an early
+        // non-numeric or non-str value: probing must not reject or rewrite it.
+        let early_non_str = RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 1,
+            fields: vec![
+                (RESERVED_NUMBER_KEY, FieldValue::Int(123)),
+                ("x", FieldValue::Str("y")),
+            ],
+        };
+        assert_eq!(
+            ZerxValue::from_serialize(&early_non_str).unwrap(),
+            object_of(&[
+                (RESERVED_NUMBER_KEY, ZerxValue::I64(123)),
+                ("x", ZerxValue::String("y".into())),
+            ])
+        );
+
+        let early_nonnumeric = RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 1,
+            fields: vec![
+                (RESERVED_NUMBER_KEY, FieldValue::Str("not-a-number")),
+                ("x", FieldValue::Str("y")),
+            ],
+        };
+        assert_eq!(
+            ZerxValue::from_serialize(&early_nonnumeric).unwrap(),
+            object_of(&[
+                (
+                    RESERVED_NUMBER_KEY,
+                    ZerxValue::String("not-a-number".into())
+                ),
+                ("x", ZerxValue::String("y".into())),
+            ])
+        );
+
+        // Original field errors survive the fallback unchanged.
+        for fields in [
+            vec![
+                (RESERVED_NUMBER_KEY, FieldValue::Str("123")),
+                ("x", FieldValue::Bad),
+            ],
+            vec![
+                (RESERVED_NUMBER_KEY, FieldValue::Int(42)),
+                ("x", FieldValue::Bad),
+            ],
+            vec![(RESERVED_NUMBER_KEY, FieldValue::Bad)],
+        ] {
+            let raw = RawStruct {
+                name: RESERVED_NUMBER_KEY,
+                declared: 1,
+                fields,
+            };
+            let error = ZerxValue::from_serialize(&raw).unwrap_err();
+            assert_eq!(error.code, ErrorCode::SERIALIZATION_FAILED);
+            assert!(error.message.contains("boom"), "{}", error.message);
+            assert!(!error.message.contains("reserved number protocol"));
+        }
+    }
+
+    enum Nest {
+        ProtocolNumber(&'static str),
+        Array(Box<Nest>),
+        Object(Box<Nest>),
+        NearMiss(Box<Nest>),
+    }
+
+    impl Serialize for Nest {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            match self {
+                Nest::ProtocolNumber(lexeme) => reserved(lexeme).serialize(ser),
+                Nest::Array(inner) => {
+                    use serde::ser::SerializeSeq;
+                    let mut seq = ser.serialize_seq(Some(1))?;
+                    seq.serialize_element(inner)?;
+                    seq.end()
+                }
+                Nest::Object(inner) => {
+                    use serde::ser::SerializeStruct;
+                    let mut state = ser.serialize_struct("Wrapper", 1)?;
+                    state.serialize_field("k", inner)?;
+                    state.end()
+                }
+                Nest::NearMiss(inner) => {
+                    use serde::ser::SerializeStruct;
+                    let mut state = ser.serialize_struct(RESERVED_NUMBER_KEY, 1)?;
+                    state.serialize_field("k", inner)?;
+                    state.end()
+                }
+            }
+        }
+    }
+
+    fn nest_arrays(depth: usize, leaf: Nest) -> Nest {
+        let mut value = leaf;
+        for _ in 0..depth {
+            value = Nest::Array(Box::new(value));
+        }
+        value
+    }
+
+    fn nest_objects(depth: usize, leaf: Nest) -> Nest {
+        let mut value = leaf;
+        for _ in 0..depth {
+            value = Nest::Object(Box::new(value));
+        }
+        value
+    }
+
+    fn deep_field_array(depth: usize, leaf: FieldValue) -> FieldValue {
+        let mut value = leaf;
+        for _ in 0..depth {
+            value = FieldValue::Array(vec![value]);
+        }
+        value
+    }
+
+    #[test]
+    fn reserved_protocol_numeric_leaves_respect_container_depth() {
+        let arrays = nest_arrays(MAX_PARSE_DEPTH, Nest::ProtocolNumber("1"));
+        let value = ZerxValue::from_serialize(&arrays).unwrap();
+        assert_eq!(value_depth(&value), MAX_PARSE_DEPTH);
+
+        let arrays = nest_arrays(MAX_PARSE_DEPTH + 1, Nest::ProtocolNumber("1"));
+        let error = ZerxValue::from_serialize(&arrays).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+
+        let objects = nest_objects(MAX_PARSE_DEPTH, Nest::ProtocolNumber("1"));
+        let value = ZerxValue::from_serialize(&objects).unwrap();
+        assert_eq!(value_depth(&value), MAX_PARSE_DEPTH);
+
+        let objects = nest_objects(MAX_PARSE_DEPTH + 1, Nest::ProtocolNumber("1"));
+        let error = ZerxValue::from_serialize(&objects).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+    }
+
+    #[test]
+    fn reserved_protocol_near_miss_structs_keep_normal_depth_charges() {
+        // Near-miss reserved struct below 99 arrays: 100 containers total.
+        let ok = nest_arrays(
+            MAX_PARSE_DEPTH - 1,
+            Nest::NearMiss(Box::new(Nest::ProtocolNumber("1"))),
+        );
+        let value = ZerxValue::from_serialize(&ok).unwrap();
+        assert_eq!(value_depth(&value), MAX_PARSE_DEPTH);
+
+        let fail = nest_arrays(
+            MAX_PARSE_DEPTH,
+            Nest::NearMiss(Box::new(Nest::ProtocolNumber("1"))),
+        );
+        let error = ZerxValue::from_serialize(&fail).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+
+        // A near-miss struct's emitted field value receives its normal charge.
+        let ok = Nest::NearMiss(Box::new(nest_arrays(
+            MAX_PARSE_DEPTH - 1,
+            Nest::ProtocolNumber("1"),
+        )));
+        let value = ZerxValue::from_serialize(&ok).unwrap();
+        assert_eq!(value_depth(&value), MAX_PARSE_DEPTH);
+
+        let fail = Nest::NearMiss(Box::new(nest_arrays(
+            MAX_PARSE_DEPTH,
+            Nest::ProtocolNumber("1"),
+        )));
+        let error = ZerxValue::from_serialize(&fail).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+    }
+
+    #[test]
+    fn reserved_protocol_late_fallback_checks_overwritten_field_values() {
+        for second_key in [RESERVED_NUMBER_KEY, "x"] {
+            let fail = RawStruct {
+                name: RESERVED_NUMBER_KEY,
+                declared: 1,
+                fields: vec![
+                    (
+                        RESERVED_NUMBER_KEY,
+                        deep_field_array(MAX_PARSE_DEPTH, FieldValue::Int(0)),
+                    ),
+                    (second_key, FieldValue::Str("1")),
+                ],
+            };
+            let error = ZerxValue::from_serialize(&fail).unwrap_err();
+            assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+        }
+
+        let ok = RawStruct {
+            name: RESERVED_NUMBER_KEY,
+            declared: 1,
+            fields: vec![
+                (
+                    RESERVED_NUMBER_KEY,
+                    deep_field_array(MAX_PARSE_DEPTH - 1, FieldValue::Int(0)),
+                ),
+                (RESERVED_NUMBER_KEY, FieldValue::Str("1")),
+            ],
+        };
+        assert_eq!(
+            ZerxValue::from_serialize(&ok).unwrap(),
+            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("1".into()))])
+        );
+    }
+
+    struct ProtoWrap(usize);
+
+    impl Serialize for ProtoWrap {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            if self.0 == 0 {
+                reserved("1").serialize(ser)
+            } else {
+                ser.serialize_some(&ProtoWrap(self.0 - 1))
+            }
+        }
+    }
+
+    struct NearMissWrap(usize);
+
+    impl Serialize for NearMissWrap {
+        fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+            if self.0 == 0 {
+                RawStruct {
+                    name: RESERVED_NUMBER_KEY,
+                    declared: 1,
+                    fields: vec![("k", FieldValue::Str("1"))],
+                }
+                .serialize(ser)
+            } else {
+                ser.serialize_some(&NearMissWrap(self.0 - 1))
+            }
+        }
+    }
+
+    #[test]
+    fn reserved_protocol_wrapper_frame_budget_matches_ordinary_struct() {
+        let ok = ZerxValue::from_serialize(&ProtoWrap(MAX_SERIALIZER_FRAMES - 1)).unwrap();
+        assert_eq!(ok, ZerxValue::U64(1));
+        let error = ZerxValue::from_serialize(&ProtoWrap(MAX_SERIALIZER_FRAMES)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+
+        let ok = ZerxValue::from_serialize(&NearMissWrap(MAX_SERIALIZER_FRAMES - 1)).unwrap();
+        assert_eq!(ok, object_of(&[("k", ZerxValue::String("1".into()))]));
+        let error = ZerxValue::from_serialize(&NearMissWrap(MAX_SERIALIZER_FRAMES)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
     }
 }
