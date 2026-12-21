@@ -110,6 +110,12 @@ impl Map {
         self.0.iter()
     }
 
+    /// Borrowed entry slice for the private borrowed deserializer's `MapAccess`,
+    /// which needs positional access without copying entries.
+    pub(crate) fn entries(&self) -> &[(std::string::String, ZerxValue)] {
+        &self.0
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }

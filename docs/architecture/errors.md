@@ -18,7 +18,7 @@
 ## Provides to
 
 - `schema-core`: `ZerxError` (structured validation failure returned by the parse flow)
-- `value-model`: `ZerxError` (structured serde bridge, map-editing and value-navigation failures)
+- `value-model`: `ZerxError` (structured serialization/deserialization, map-editing and value-navigation failures)
 - `json-schema`: `ZerxError` (structured import failure)
 - `policy`: `ZerxError` (structured pipeline failure)
 - `lua`: `ZerxError` (structured validation failure returned by `validate_lua`)
@@ -48,6 +48,7 @@
 - `received`, `expected`, and `inner_errors` MUST be omitted from serialised output when `None` or empty.
 - `ZerxError` MUST implement `Serialize` and MUST NOT implement `Deserialize`; errors flow outward only.
 - `ZerxError` MUST implement `std::error::Error`.
+- Serde custom deserialization errors MUST become `DESERIALIZATION_FAILED` through the deserialization error trait; this MUST NOT add data deserialization of `ZerxError` itself.
 - The `ErrorCode` catalogue is open: each module MUST declare the codes it introduces in its own `impl ErrorCode` block, and no central exhaustive enum of all codes exists.
 - Any module MAY raise any declared code; this concern declares only the seed codes `UNKNOWN_ERROR`, `TYPE_MISMATCH` and `UNION_MISMATCH`.
 - The union-failure aggregation constructor is owned by this concern; which errors to pass and any variant-selection heuristic belong to the union type in `types`.

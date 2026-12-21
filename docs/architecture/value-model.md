@@ -3,7 +3,7 @@
 ## Purpose
 
 - This concern owns `ZerxValue`: the validated dynamic value spanning serde's full data model (including bytes).
-- This concern owns the serde bridge — accepting any `T: Serialize` and serialising any `ZerxValue` to any serde format.
+- This concern owns the serde bridge — accepting serializable typed values, deserializing borrowed dynamic values into typed data, and serialising dynamic values to serde formats.
 
 ## Non-Goals
 
@@ -12,7 +12,7 @@
 
 ## Consumes from
 
-- `errors`: `ZerxError` (structured serde bridge, map-editing and value-navigation failures)
+- `errors`: `ZerxError` (structured serialization/deserialization, map-editing and value-navigation failures)
 - `schema-core`: `JSON Pointer parsing` (shared RFC 6901 escape and array-index rules)
 - `schema-core`: `MAX_PARSE_DEPTH` (nesting bound enforced by the serde-in bridge)
 
@@ -26,7 +26,7 @@
 
 ## External Contracts
 
-None.
+- Borrowed dynamic values MUST expose serde deserialization with structured errors and borrowed string/byte access.
 
 ## External Services
 
@@ -34,7 +34,7 @@ None.
 
 ## Architecturally Significant Dependencies
 
-- `serde` — the `Serialize`/`Serializer` traits define the architecture of the bridge; replacing serde would require redesigning this entire concern.
+- `serde` — the serialization and deserialization traits define the architecture of the bridge; replacing serde would require redesigning this entire concern.
 
 ## Constraints
 
@@ -66,6 +66,28 @@ None.
 - Value pointers MUST share Delta/Replace RFC 6901 parsing, address the root with an empty pointer, and treat object keys literally after decoding.
 - Pointer navigation MUST distinguish malformed syntax from missing keys, out-of-range indices and scalar descent using the existing delta error codes and paths.
 - Mutable pointer navigation MUST NOT modify the tree before returning a target or on failure.
+
+### Typed deserialization
+
+- Typed numeric requests MUST accept only numeric variants exactly representable in the requested sign, width and format; rounding, truncation and saturation MUST be refused.
+- Numeric deserialization and dynamic numeric dispatch MUST refuse non-finite floats with `DESERIALIZATION_FAILED`.
+- Float paths MUST preserve signed zero; integral negative zero MAY become integer zero.
+- Dynamic dispatch MUST visit the stored kind without coercion.
+- Strings MUST remain strings; character requests MUST require exactly one Unicode scalar.
+- Bytes MUST deserialize only through the bytes or byte-buffer path; numeric arrays MUST NOT become bytes and bytes MUST NOT become sequences.
+- Sequences and tuples MUST require arrays; maps and structs MUST require objects, including for empty containers.
+- Tuple deserialization MUST require the requested length; successful visitors MUST NOT leave sequence elements or map entries unconsumed.
+- Unit MUST accept only null; options MUST map null to absence and other values to presence.
+- Ignored values MUST be accepted without traversing their contents, including non-finite or deeply nested contents.
+- Newtype structs MUST remain transparent.
+- Enum deserialization MUST support the serializer's string unit variants and single-key object payload variants with matching payload kinds; unit payloads in objects MUST require null.
+- Only map-key deserialization MAY decode stored strings as scalar keys, unit enums or newtypes, using the canonical text emitted by the serializer.
+- Numeric keys MUST be finite and use an exact roundtrip spelling; compound key forms unsupported by serialization MUST remain unsupported.
+- Typed roundtrip guarantees MUST exclude information discarded by serialization, including colliding key spellings and option states serialized identically to null.
+- Deserialization failures MUST use `DESERIALIZATION_FAILED` with root-relative paths through array indices, object keys and enum payload variants.
+- Missing struct fields MUST identify their containing object; invalid keys MUST include the key segment.
+- Deserialization MUST bound container depth by `MAX_PARSE_DEPTH` and nested calls by three times that limit, including transparent wrappers and newtype keys; exceeding either MUST return `PARSE_DEPTH_EXCEEDED` before recursion.
+- Struct and tuple enum payload containers MUST share their variant's charged level, matching serializer accounting.
 
 ## Related Decisions
 

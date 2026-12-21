@@ -123,7 +123,7 @@ the imported counterpart of the existing Lua missing-default case.
 
 | Area | Boundary | Concern | Perspectives |
 |---|---|---|---|
-| `value` | unit | `value-model` | ordered map editing, pointer navigation and RFC conformance, serde bridge round-trip, type mapping, reserved number protocol and ordinary-struct fidelity, numeric rounding, serialization failures, nesting and serializer-call bounds |
+| `value`, `value_de` | unit | `value-model` | ordered map editing, pointer navigation and RFC conformance, exact numeric conversion, strict kinds, typed roundtrip and borrowed deserialization conformance, serde bridge round-trip, type mapping, reserved number protocol and ordinary-struct fidelity, numeric rounding, serialization failures, nesting and serializer-call bounds |
 | `schema` | unit | `schema-core` | modifier composition, parse flow, lazy & cyclic schemas, `MAX_PARSE_DEPTH` boundary |
 | `delta` | unit | `schema-core` | `parse_delta` and `replace` happy path, partial-update semantics, failure modes |
 | `types` | unit | `types` | per-type happy & sad paths, validator boundaries (incl. `unique_items`), special-type composition, builder-value depth bound |

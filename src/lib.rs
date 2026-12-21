@@ -11,6 +11,7 @@ mod policy;
 mod schema;
 mod types;
 mod value;
+mod value_de;
 
 pub use error::{ErrorCode, ZerxError};
 pub use json_schema::{from_json_schema, ExportOptions, DRAFT_2020_12};

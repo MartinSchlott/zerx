@@ -257,7 +257,7 @@ Deep or cyclic serde input errors `parse_depth_exceeded` rather than overflowing
 
 MIT. See `LICENSE`.
 
-## Unreleased: map and value access
+## Unreleased: map access and typed deserialization
 
 `Map` retains its insertion-ordered Vec storage and existing overwrite-on-insert behaviour.
 
@@ -267,3 +267,21 @@ MIT. See `LICENSE`.
 - `ZerxValue::pointer(&self, path: &str) -> Result<&ZerxValue, ZerxError>` and `pointer_mut(&mut self, path: &str) -> Result<&mut ZerxValue, ZerxError>` share Delta/Replace RFC 6901 parsing. The empty pointer addresses the root; escape object-key slashes as `~1` and tildes as `~0`. Array indices must be unsigned decimal without leading zeroes.
 
 Pointer failures distinguish `INVALID_POINTER` (syntax or index grammar), `MISSING_PARENT` (absent object key), `INDEX_OUT_OF_RANGE` and `INVALID_PATH` (scalar descent). Invalid index paths name the consumed parent; navigation failures include the failing segment. Mutable navigation leaves the tree untouched on failure. These additions are unreleased on main; the latest release remains 3.3.0.
+
+A borrowed `ZerxValue` now implements serde's `Deserializer`:
+
+```rust
+use serde::Deserialize;
+use zerx::ZerxValue;
+
+let value = ZerxValue::from_serialize(&vec![1_i64, 2, 3])?;
+let numbers = Vec::<i64>::deserialize(&value)?;
+assert_eq!(numbers, vec![1, 2, 3]);
+# Ok::<(), zerx::ZerxError>(())
+```
+
+Numeric conversion in either direction requires exact representation: `22 → f64` and `1.0 → i64` succeed; `1.5 → i64`, `256 → u8` and `9007199254740993 → f64` fail. Non-finite numeric inputs are refused; float paths preserve signed zero. Strings remain strings, arrays remain sequences, objects remain maps, and `Bytes` supports only serde's bytes/byte-buffer path. Use a custom bytes wrapper when you need byte fidelity; ordinary `Vec<u8>` uses serde's sequence path.
+
+Unit accepts only `Null`; `Option` keeps the 3.x convention (`Null → None`); ignored values accept any contents without traversal. Borrowed `&str` and `&[u8]` refer to the stored data. Enums and map keys support the shapes `from_serialize` produces: only the map-key adapter decodes canonical textual scalar keys, so a String value containing `"42"` cannot become an integer. Numeric keys require finite canonical roundtrip spellings. Typed roundtrips cannot restore information serialization discards, such as colliding key spellings or `Some(())` versus `None`.
+
+Failures return `ZerxError` with `DESERIALIZATION_FAILED` and a root-relative path through keys, indices and enum variants; missing fields identify their containing object. Container and transparent-wrapper recursion are bounded and use `PARSE_DEPTH_EXCEEDED` on refusal. These features remain unreleased on main with no dependency or version change.

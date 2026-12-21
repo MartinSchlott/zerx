@@ -14,7 +14,7 @@ This file defines the topology of `docs/architecture/`. Every concern file in th
 
 ## System Seams
 
-- Serde boundary — owned by `value-model` (any `T: Serialize` in, any serde format out).
+- Serde boundary — owned by `value-model` (serializable typed data in; typed deserialization and any serde format out).
 - JSON Schema boundary — owned by `json-schema`.
 - External `$ref` resolution through the caller's resolver — owned by `policy`.
 - Lua data boundary (`lua` feature) — owned by `lua`.
