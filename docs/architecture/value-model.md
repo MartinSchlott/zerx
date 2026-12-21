@@ -12,7 +12,8 @@
 
 ## Consumes from
 
-- `errors`: `ZerxError` (serialisation failure surfaced by the serde-in bridge)
+- `errors`: `ZerxError` (structured serde bridge, map-editing and value-navigation failures)
+- `schema-core`: `JSON Pointer parsing` (shared RFC 6901 escape and array-index rules)
 - `schema-core`: `MAX_PARSE_DEPTH` (nesting bound enforced by the serde-in bridge)
 
 ## Provides to
@@ -59,6 +60,12 @@ None.
 - Object entries MUST be stored and serialised in insertion order.
 - `Map::insert` MUST overwrite the existing value in place for a duplicate key and MUST preserve the insertion position of the first occurrence.
 - `From<Vec<u8>>` MUST NOT be implemented for `ZerxValue`; `Bytes` MUST be constructed explicitly to prevent the array/bytes ambiguity.
+
+- Duplicate-rejecting insertion MUST return the rejected value alongside a structured `DUPLICATE_KEY` error and MUST leave existing entries and order unchanged.
+- Map removal MUST preserve the relative order of remaining entries; absent lookup or removal MUST return no value without mutation.
+- Value pointers MUST share Delta/Replace RFC 6901 parsing, address the root with an empty pointer, and treat object keys literally after decoding.
+- Pointer navigation MUST distinguish malformed syntax from missing keys, out-of-range indices and scalar descent using the existing delta error codes and paths.
+- Mutable pointer navigation MUST NOT modify the tree before returning a target or on failure.
 
 ## Related Decisions
 

@@ -256,3 +256,14 @@ Deep or cyclic serde input errors `parse_depth_exceeded` rather than overflowing
 ## License
 
 MIT. See `LICENSE`.
+
+## Unreleased: map and value access
+
+`Map` retains its insertion-ordered Vec storage and existing overwrite-on-insert behaviour.
+
+- `try_insert(&mut self, key: impl Into<String>, value: ZerxValue) -> Result<(), (ZerxError, ZerxValue)>` appends an absent key. A duplicate returns `DUPLICATE_KEY` at `[key]` together with the rejected value; existing content and order stay unchanged.
+- `remove(&mut self, key: &str) -> Option<ZerxValue>` preserves the order of the remaining entries.
+- `get_mut(&mut self, key: &str) -> Option<&mut ZerxValue>` gives mutable access to an existing value.
+- `ZerxValue::pointer(&self, path: &str) -> Result<&ZerxValue, ZerxError>` and `pointer_mut(&mut self, path: &str) -> Result<&mut ZerxValue, ZerxError>` share Delta/Replace RFC 6901 parsing. The empty pointer addresses the root; escape object-key slashes as `~1` and tildes as `~0`. Array indices must be unsigned decimal without leading zeroes.
+
+Pointer failures distinguish `INVALID_POINTER` (syntax or index grammar), `MISSING_PARENT` (absent object key), `INDEX_OUT_OF_RANGE` and `INVALID_PATH` (scalar descent). Invalid index paths name the consumed parent; navigation failures include the failing segment. Mutable navigation leaves the tree untouched on failure. These additions are unreleased on main; the latest release remains 3.3.0.

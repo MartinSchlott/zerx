@@ -34,11 +34,11 @@ This file lists the project's binding design decisions. Entries are normative an
 **Rationale:** The "bastard" is exactly what serde models but JSON discards; buffers must be first-class without being made JSON-clean first.
 **Consequence:** `ZerxValue` is a single serde-bridgeable layer with full roundtrip through any serde format; the Lua input type is separate, not a `ZerxValue` layer.
 
-### D-result-only-api
+### D-result-only-api-with-insert-recovery
 
-**Decision:** Every fallible operation returns `Result<_, ZerxError>`; we provide no throwing variant and do not mirror Zex's `parse`/`safeParse` split.
-**Rationale:** Rust's `Result` and `?` collapse Zex's dual API into one idiomatic path.
-**Consequence:** Every fallible public operation MUST return `Result` with no panicking or `Option`-returning twin; JSON Schema export is infallible by design (`docs/architecture/json-schema.md`).
+**Decision:** Fallible operations return structured errors through `Result`, not throwing or parallel safe/throwing APIs; duplicate-rejecting map insertion additionally returns its rejected input.
+**Rationale:** Rust's `Result` and `?` provide one idiomatic failure path; rejected insertion must preserve caller ownership without embedding values in the shared error model.
+**Consequence:** Every fallible public operation MUST return `Result<_, ZerxError>`, except `Map::try_insert`, which MUST return `Result<(), (ZerxError, ZerxValue)>`. No panicking or `Option`-returning twin MAY be added. Absence from map lookup, mutable lookup or removal is a lookup result, not an operation failure. JSON Schema export remains infallible by design.
 
 ### D-serde-foundation
 
@@ -62,4 +62,9 @@ This file lists the project's binding design decisions. Entries are normative an
 
 ## Superseded
 
-(No superseded decisions yet.)
+### D-result-only-api
+
+**Decision:** Every fallible operation returns `Result<_, ZerxError>`; we provide no throwing variant and do not mirror Zex's `parse`/`safeParse` split.
+**Rationale:** Rust's `Result` and `?` collapse Zex's dual API into one idiomatic path.
+**Consequence:** Every fallible public operation MUST return `Result` with no panicking or `Option`-returning twin; JSON Schema export is infallible by design (`docs/architecture/json-schema.md`).
+**Superseded by:** `D-result-only-api-with-insert-recovery` — preserves the result-only API with rejected insertion input recovery.

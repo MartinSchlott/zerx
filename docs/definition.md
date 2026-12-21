@@ -23,6 +23,7 @@
 ## Features
 
 - `Runtime schema assembly` — schemas are values built from runtime data and composed via `omit`, `partial`, and `extend`.
+- `Dynamic value access` — values MUST support ordered map editing and RFC 6901 read and mutable access.
 - `Dynamic value validation` — any `T: Serialize` validates directly against a schema and returns a structured result.
 - `Non-JSON-clean validation` — buffers and Lua data values validate without first being made JSON-clean.
 - `Strict validation` — unknown object properties are rejected by default; relaxing is explicit.

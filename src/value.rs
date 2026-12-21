@@ -31,6 +31,7 @@ fn input_depth_error() -> ZerxError {
 
 impl ErrorCode {
     pub const SERIALIZATION_FAILED: ErrorCode = ErrorCode::new("serialization_failed");
+    pub const DUPLICATE_KEY: ErrorCode = ErrorCode::new("duplicate_key");
 }
 
 // ---------------------------------------------------------------------------
@@ -65,6 +66,40 @@ impl Map {
         } else {
             self.0.push((key, value));
         }
+    }
+
+    /// Insert only an absent key, returning the rejected value intact so the
+    /// caller does not lose ownership. An existing key leaves the map — value
+    /// and order alike — untouched.
+    pub fn try_insert(
+        &mut self,
+        key: impl Into<String>,
+        value: ZerxValue,
+    ) -> Result<(), (ZerxError, ZerxValue)> {
+        let key = key.into();
+        if self.0.iter().any(|(k, _)| k == &key) {
+            return Err((
+                ZerxError::new(
+                    ErrorCode::DUPLICATE_KEY,
+                    format!("object key {key:?} is already present"),
+                )
+                .at(vec![key]),
+                value,
+            ));
+        }
+        self.0.push((key, value));
+        Ok(())
+    }
+
+    /// Remove the matching entry, keeping the relative order of the rest.
+    /// An absent key is a lookup miss, not an error.
+    pub fn remove(&mut self, key: &str) -> Option<ZerxValue> {
+        let idx = self.0.iter().position(|(k, _)| k == key)?;
+        Some(self.0.remove(idx).1)
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut ZerxValue> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     pub fn get(&self, key: &str) -> Option<&ZerxValue> {
@@ -207,6 +242,141 @@ impl ZerxValue {
     pub fn get_index(&self, index: usize) -> Option<&ZerxValue> {
         self.as_array()?.get(index)
     }
+
+    /// Resolve an RFC 6901 JSON Pointer against this value. The empty pointer
+    /// addresses the root. The pointer is parsed in full before any navigation,
+    /// so malformed syntax fails without inspecting the tree.
+    pub fn pointer(&self, path: &str) -> Result<&ZerxValue, ZerxError> {
+        let segments = crate::delta::parse_pointer(path)?;
+        walk_pointer(self, &segments)
+    }
+
+    /// Resolve an RFC 6901 JSON Pointer to a mutable position. Navigation never
+    /// mutates; a failing pointer leaves the tree exactly as it was.
+    pub fn pointer_mut(&mut self, path: &str) -> Result<&mut ZerxValue, ZerxError> {
+        let segments = crate::delta::parse_pointer(path)?;
+        walk_pointer_mut(self, &segments)
+    }
+}
+
+// Path of a failed navigation step: every segment already consumed plus the
+// failing one, matching delta's error paths.
+fn error_path_at(consumed: &[std::string::String], seg: &str) -> Vec<std::string::String> {
+    let mut path = consumed.to_vec();
+    path.push(seg.to_owned());
+    path
+}
+
+// Iterative pointer navigation. Iteration (rather than recursion) keeps
+// caller-built deep values from adding stack risk; `delta`'s `replace` rebuilds
+// recursively, but read/mutable access needs no such pass. Errors carry the
+// same paths and descriptors as delta navigation.
+fn walk_pointer<'a>(
+    root: &'a ZerxValue,
+    segments: &[std::string::String],
+) -> Result<&'a ZerxValue, ZerxError> {
+    let mut current = root;
+    let mut consumed: Vec<std::string::String> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        current = match current {
+            // Numeric-looking keys on objects stay literal: only arrays parse
+            // their segment as an index.
+            ZerxValue::Object(map) => match map.get(seg) {
+                Some(child) => child,
+                None => {
+                    return Err(ZerxError::new(
+                        ErrorCode::MISSING_PARENT,
+                        format!("object key {seg:?} is absent from the instance"),
+                    )
+                    .at(error_path_at(&consumed, seg))
+                    .expected("existing parent key")
+                    .received(seg.clone()))
+                }
+            },
+            ZerxValue::Array(items) => {
+                let idx = crate::delta::parse_index(seg, &consumed)?;
+                if idx >= items.len() {
+                    return Err(ZerxError::new(
+                        ErrorCode::INDEX_OUT_OF_RANGE,
+                        format!("array index {idx} is out of range (length {})", items.len()),
+                    )
+                    .at(error_path_at(&consumed, seg)));
+                }
+                &items[idx]
+            }
+            // Closed match — no `_` arm so a future ZerxValue variant is a compile error here.
+            ZerxValue::Null
+            | ZerxValue::Bool(_)
+            | ZerxValue::I64(_)
+            | ZerxValue::U64(_)
+            | ZerxValue::I128(_)
+            | ZerxValue::U128(_)
+            | ZerxValue::F64(_)
+            | ZerxValue::String(_)
+            | ZerxValue::Bytes(_) => {
+                return Err(ZerxError::new(
+                    ErrorCode::INVALID_PATH,
+                    "cannot descend into a non-container value",
+                )
+                .at(error_path_at(&consumed, seg)))
+            }
+        };
+        consumed.push(seg.clone());
+    }
+    Ok(current)
+}
+
+fn walk_pointer_mut<'a>(
+    root: &'a mut ZerxValue,
+    segments: &[std::string::String],
+) -> Result<&'a mut ZerxValue, ZerxError> {
+    let mut current = root;
+    let mut consumed: Vec<std::string::String> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        current = match current {
+            ZerxValue::Object(map) => match map.get_mut(seg) {
+                Some(child) => child,
+                None => {
+                    return Err(ZerxError::new(
+                        ErrorCode::MISSING_PARENT,
+                        format!("object key {seg:?} is absent from the instance"),
+                    )
+                    .at(error_path_at(&consumed, seg))
+                    .expected("existing parent key")
+                    .received(seg.clone()))
+                }
+            },
+            ZerxValue::Array(items) => {
+                let idx = crate::delta::parse_index(seg, &consumed)?;
+                if idx >= items.len() {
+                    return Err(ZerxError::new(
+                        ErrorCode::INDEX_OUT_OF_RANGE,
+                        format!("array index {idx} is out of range (length {})", items.len()),
+                    )
+                    .at(error_path_at(&consumed, seg)));
+                }
+                &mut items[idx]
+            }
+            // Closed match — no `_` arm so a future ZerxValue variant is a compile error here.
+            ZerxValue::Null
+            | ZerxValue::Bool(_)
+            | ZerxValue::I64(_)
+            | ZerxValue::U64(_)
+            | ZerxValue::I128(_)
+            | ZerxValue::U128(_)
+            | ZerxValue::F64(_)
+            | ZerxValue::String(_)
+            | ZerxValue::Bytes(_) => {
+                return Err(ZerxError::new(
+                    ErrorCode::INVALID_PATH,
+                    "cannot descend into a non-container value",
+                )
+                .at(error_path_at(&consumed, seg)))
+            }
+        };
+        consumed.push(seg.clone());
+    }
+    Ok(current)
 }
 
 // ---------------------------------------------------------------------------
@@ -2368,5 +2538,312 @@ mod tests {
         assert_eq!(ok, object_of(&[("k", ZerxValue::String("1".into()))]));
         let error = ZerxValue::from_serialize(&NearMissWrap(MAX_SERIALIZER_FRAMES)).unwrap_err();
         assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
+    }
+
+    // ------------------------------------------------------------------
+    // Ordered map editing: try_insert, remove, get_mut
+    // ------------------------------------------------------------------
+
+    fn keys_of(map: &Map) -> Vec<&str> {
+        map.iter().map(|(k, _)| k.as_str()).collect()
+    }
+
+    #[test]
+    fn map_try_insert_accepts_absent_and_recovers_rejected_value() {
+        let mut m = Map::new();
+        assert!(m.try_insert("a", ZerxValue::I64(1)).is_ok());
+        assert!(m.try_insert(String::from("b"), ZerxValue::I64(2)).is_ok());
+        assert_eq!(keys_of(&m), vec!["a", "b"]);
+
+        // Rejection hands the caller its value back and leaves the map intact.
+        let (err, recovered) = m.try_insert("a", ZerxValue::I64(99)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DUPLICATE_KEY);
+        assert_eq!(err.code.as_str(), "duplicate_key");
+        assert_eq!(err.path, vec!["a".to_string()]);
+        assert_eq!(recovered, ZerxValue::I64(99));
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.get("a"), Some(&ZerxValue::I64(1)));
+        assert_eq!(keys_of(&m), vec!["a", "b"]);
+
+        // A later absent key still lands at the end.
+        assert!(m.try_insert("c", ZerxValue::I64(3)).is_ok());
+        assert_eq!(keys_of(&m), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn map_remove_preserves_order_and_absent_lookup_is_none() {
+        let mut m = Map::new();
+        m.insert("a", ZerxValue::I64(1));
+        m.insert("b", ZerxValue::I64(2));
+        m.insert("c", ZerxValue::I64(3));
+
+        assert_eq!(m.remove("b"), Some(ZerxValue::I64(2)));
+        assert_eq!(keys_of(&m), vec!["a", "c"]);
+
+        let before = m.clone();
+        assert_eq!(m.remove("absent"), None);
+        assert_eq!(m, before);
+
+        // Reinsertion of a deleted key appends at the end.
+        assert_eq!(m.remove("a"), Some(ZerxValue::I64(1)));
+        m.insert("a", ZerxValue::I64(10));
+        assert_eq!(keys_of(&m), vec!["c", "a"]);
+
+        let mut empty = Map::new();
+        assert_eq!(empty.remove("x"), None);
+        assert_eq!(empty.get("x"), None);
+    }
+
+    #[test]
+    fn map_get_mut_mutates_value_in_place() {
+        let mut m = Map::new();
+        m.insert("a", ZerxValue::I64(1));
+        m.insert("b", ZerxValue::I64(2));
+
+        *m.get_mut("b").unwrap() = ZerxValue::String("two".into());
+        assert_eq!(m.get("b"), Some(&ZerxValue::String("two".into())));
+        assert_eq!(keys_of(&m), vec!["a", "b"]);
+
+        assert!(m.get_mut("absent").is_none());
+        let mut empty = Map::new();
+        assert!(empty.get_mut("a").is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // RFC 6901 value access: pointer / pointer_mut
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn pointer_root_and_empty_key() {
+        let root = object_of(&[("", ZerxValue::I64(0)), ("a", ZerxValue::I64(1))]);
+        assert_eq!(root.pointer("").unwrap(), &root);
+        assert_eq!(root.pointer("/").unwrap(), &ZerxValue::I64(0));
+        assert_eq!(root.pointer("/a").unwrap(), &ZerxValue::I64(1));
+
+        let nested = object_of(&[("", object_of(&[("", ZerxValue::Bool(true))]))]);
+        assert_eq!(nested.pointer("//").unwrap(), &ZerxValue::Bool(true));
+
+        // An empty segment is not a valid array index.
+        let arr = ZerxValue::Array(vec![ZerxValue::I64(1)]);
+        let err = arr.pointer("/").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_POINTER);
+        assert!(err.path.is_empty());
+    }
+
+    #[test]
+    fn pointer_decodes_escapes_in_rfc_order_and_unicode_keys() {
+        let v = object_of(&[
+            ("a/b", ZerxValue::I64(1)),
+            ("m~n", ZerxValue::I64(2)),
+            ("~1", ZerxValue::I64(3)),
+            ("ü/键", ZerxValue::I64(4)),
+            ("a~1b", ZerxValue::I64(5)),
+        ]);
+        assert_eq!(v.pointer("/a~1b").unwrap(), &ZerxValue::I64(1));
+        assert_eq!(v.pointer("/m~0n").unwrap(), &ZerxValue::I64(2));
+        // "~01" decodes ~1 first (no match) then ~0→~ giving "~1", not "/".
+        assert_eq!(v.pointer("/~01").unwrap(), &ZerxValue::I64(3));
+        assert_eq!(v.pointer("/ü~1键").unwrap(), &ZerxValue::I64(4));
+        // The escaped-for-itself key "a~1b" is addressed by escaping the tilde.
+        assert_eq!(v.pointer("/a~01b").unwrap(), &ZerxValue::I64(5));
+    }
+
+    #[test]
+    fn pointer_object_keys_stay_literal_for_numeric_segments() {
+        let v = object_of(&[
+            ("0", ZerxValue::String("zero".into())),
+            ("01", ZerxValue::String("leading".into())),
+            ("-1", ZerxValue::String("negative".into())),
+        ]);
+        assert_eq!(v.pointer("/0").unwrap(), &ZerxValue::String("zero".into()));
+        assert_eq!(
+            v.pointer("/01").unwrap(),
+            &ZerxValue::String("leading".into())
+        );
+        assert_eq!(
+            v.pointer("/-1").unwrap(),
+            &ZerxValue::String("negative".into())
+        );
+    }
+
+    #[test]
+    fn pointer_navigates_nested_arrays_and_objects() {
+        let item = |name: &str| object_of(&[("name", ZerxValue::String(name.into()))]);
+        let v = ZerxValue::Object({
+            let mut m = Map::new();
+            m.insert("items", ZerxValue::Array(vec![item("a"), item("b")]));
+            m.insert(
+                "matrix",
+                ZerxValue::Array(vec![
+                    ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]),
+                    ZerxValue::Array(vec![ZerxValue::I64(3), ZerxValue::I64(4)]),
+                ]),
+            );
+            m
+        });
+        assert_eq!(
+            v.pointer("/items/1/name").unwrap(),
+            &ZerxValue::String("b".into())
+        );
+        assert_eq!(v.pointer("/matrix/1/0").unwrap(), &ZerxValue::I64(3));
+    }
+
+    #[test]
+    fn pointer_rejects_malformed_syntax_before_walking() {
+        let v = object_of(&[("a", ZerxValue::I64(1))]);
+        for bad in ["a/b", "/a~2b", "/a~", "/~", "/a/b~x"] {
+            let err = v.pointer(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_POINTER, "{bad}");
+            assert!(err.expected.is_none(), "{bad}");
+            assert!(err.received.is_none(), "{bad}");
+            let mut v2 = v.clone();
+            let err = v2.pointer_mut(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_POINTER, "{bad}");
+        }
+        // The whole pointer is parsed first: a malformed later segment wins
+        // over a missing earlier key.
+        let err = v.pointer("/missing/~2").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_POINTER);
+        assert!(err.path.is_empty());
+    }
+
+    #[test]
+    fn pointer_rejects_invalid_array_indices_at_consumed_path() {
+        let v = ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]);
+        let bad = [
+            "01",
+            "00",
+            "+1",
+            "-1",
+            "1 ",
+            " 1",
+            "\t1",
+            "\u{0661}",
+            "\u{00B2}",
+            "x",
+            "99999999999999999999999999999999999999",
+        ];
+        for seg in bad {
+            let path = format!("/{seg}");
+            let err = v.pointer(&path).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_POINTER, "{seg:?}");
+            assert!(err.path.is_empty(), "{seg:?}");
+            assert!(err.expected.is_none(), "{seg:?}");
+            assert!(err.received.is_none(), "{seg:?}");
+        }
+        // A malformed index inside a container carries the consumed parent path.
+        let nested = object_of(&[("a", ZerxValue::Array(vec![ZerxValue::I64(1)]))]);
+        let err = nested.pointer("/a/01").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_POINTER);
+        assert_eq!(err.path, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn pointer_reports_out_of_range_missing_key_and_scalar_descent() {
+        let v = object_of(&[
+            ("arr", ZerxValue::Array(vec![ZerxValue::I64(1)])),
+            ("s", ZerxValue::String("x".into())),
+            ("inner", object_of(&[("b", ZerxValue::I64(2))])),
+        ]);
+
+        let err = v.pointer("/arr/1").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INDEX_OUT_OF_RANGE);
+        assert_eq!(err.path, vec!["arr".to_string(), "1".to_string()]);
+        assert!(err.expected.is_none());
+        assert!(err.received.is_none());
+
+        let err = v.pointer("/missing").unwrap_err();
+        assert_eq!(err.code, ErrorCode::MISSING_PARENT);
+        assert_eq!(err.path, vec!["missing".to_string()]);
+        assert_eq!(err.expected.as_deref(), Some("existing parent key"));
+        assert_eq!(err.received.as_deref(), Some("missing"));
+
+        let err = v.pointer("/inner/missing").unwrap_err();
+        assert_eq!(err.code, ErrorCode::MISSING_PARENT);
+        assert_eq!(err.path, vec!["inner".to_string(), "missing".to_string()]);
+        assert_eq!(err.expected.as_deref(), Some("existing parent key"));
+        assert_eq!(err.received.as_deref(), Some("missing"));
+
+        let err = v.pointer("/s/deeper").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PATH);
+        assert_eq!(err.path, vec!["s".to_string(), "deeper".to_string()]);
+        assert!(err.expected.is_none());
+        assert!(err.received.is_none());
+
+        let err = v.pointer("/arr/0/deeper").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_PATH);
+        assert_eq!(
+            err.path,
+            vec!["arr".to_string(), "0".to_string(), "deeper".to_string()]
+        );
+    }
+
+    #[test]
+    fn pointer_mut_mutates_in_place_and_failure_leaves_tree_unchanged() {
+        let mut v = object_of(&[
+            (
+                "a",
+                ZerxValue::Array(vec![object_of(&[("b", ZerxValue::I64(1))])]),
+            ),
+            ("c", ZerxValue::I64(2)),
+        ]);
+
+        *v.pointer_mut("/a/0/b").unwrap() = ZerxValue::I64(9);
+        assert_eq!(v.pointer("/a/0/b").unwrap(), &ZerxValue::I64(9));
+        *v.pointer_mut("").unwrap() = ZerxValue::Bool(true);
+        assert_eq!(v, ZerxValue::Bool(true));
+
+        let mut v = object_of(&[
+            (
+                "a",
+                ZerxValue::Array(vec![object_of(&[("b", ZerxValue::I64(1))])]),
+            ),
+            ("c", ZerxValue::I64(2)),
+        ]);
+        let snapshot = v.clone();
+        let failures: [(&str, ErrorCode, Vec<&str>); 5] = [
+            ("/missing", ErrorCode::MISSING_PARENT, vec!["missing"]),
+            ("/a/9", ErrorCode::INDEX_OUT_OF_RANGE, vec!["a", "9"]),
+            (
+                "/a/0/b/deeper",
+                ErrorCode::INVALID_PATH,
+                vec!["a", "0", "b", "deeper"],
+            ),
+            ("/a/01", ErrorCode::INVALID_POINTER, vec!["a"]),
+            ("/a/0/b~2", ErrorCode::INVALID_POINTER, vec![]),
+        ];
+        for (path, code, expected_path) in failures {
+            let err = v.pointer_mut(path).unwrap_err();
+            assert_eq!(err.code, code, "{path}");
+            assert_eq!(
+                err.path,
+                expected_path
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>(),
+                "{path}"
+            );
+            assert_eq!(v, snapshot, "{path}");
+        }
+    }
+
+    #[test]
+    fn pointer_walks_deep_values_iteratively() {
+        on_2mb_thread(|| {
+            const DEPTH: usize = 50_000;
+            let mut v = ZerxValue::I64(7);
+            for _ in 0..DEPTH {
+                v = ZerxValue::Array(vec![v]);
+            }
+            let path = "/0".repeat(DEPTH);
+            {
+                assert_eq!(v.pointer(&path).unwrap(), &ZerxValue::I64(7));
+                *v.pointer_mut(&path).unwrap() = ZerxValue::I64(8);
+                assert_eq!(v.pointer(&path).unwrap(), &ZerxValue::I64(8));
+                let over = format!("{path}/0");
+                assert_eq!(v.pointer(&over).unwrap_err().code, ErrorCode::INVALID_PATH);
+            }
+            crate::value::dispose(v);
+        });
     }
 }

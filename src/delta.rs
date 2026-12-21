@@ -23,7 +23,9 @@ impl ErrorCode {
 // JSON Pointer parser (RFC 6901)
 // ---------------------------------------------------------------------------
 
-fn parse_pointer(path: &str) -> Result<Vec<std::string::String>, ZerxError> {
+// Shared with value access (`ZerxValue::pointer`/`pointer_mut`) so both
+// interfaces decode escapes identically.
+pub(crate) fn parse_pointer(path: &str) -> Result<Vec<std::string::String>, ZerxError> {
     if path.is_empty() {
         return Ok(vec![]);
     }
@@ -52,7 +54,7 @@ fn parse_pointer(path: &str) -> Result<Vec<std::string::String>, ZerxError> {
 
 // Accepts only RFC 6901 array indices: "0" or a non-negative decimal integer
 // without a leading zero (no sign, no leading-+, no whitespace).
-fn parse_index(seg: &str, consumed: &[std::string::String]) -> Result<usize, ZerxError> {
+pub(crate) fn parse_index(seg: &str, consumed: &[std::string::String]) -> Result<usize, ZerxError> {
     if seg.is_empty()
         || !seg.bytes().all(|b| b.is_ascii_digit())
         || (seg.len() > 1 && seg.starts_with('0'))

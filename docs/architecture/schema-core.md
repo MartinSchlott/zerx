@@ -23,6 +23,8 @@
 
 ## Provides to
 
+- `value-model`: `JSON Pointer parsing` (shared RFC 6901 escape and array-index rules)
+
 - `types`: `Schema` (core representation that type variants extend by adding `SchemaKind` variants)
 - `types`: `Validator` (trait contract that concrete type validators implement)
 - `json-schema`: `Schema` (schema value that export reads and import reconstructs)
@@ -60,7 +62,7 @@ None.
 - For a `lazy` schema the outer lazy's own `nullable` null short-circuit and builder-value defect gate MUST run before resolution; the resolved inner schema then MUST run its own full present-value parse flow, followed by the outer lazy's refinement predicates. A `lazy` carries its own modifiers like every other schema; delegating before the short-circuit would discard the outer `nullable`.
 - The parse flow for a **missing** value MUST proceed in this fixed order: if the node carries a builder-value defect, return `Err(PARSE_DEPTH_EXCEEDED)`; else if `default` is set, parse the default and return it; else if `optional` is set, omit the field from output; else return `Err(REQUIRED)`.
 - A missing optional field MUST be omitted from output; it MUST NOT be emitted as `Null`.
-- A value passed to `default`, `meta`, `example` or `literal` that is nested deeper than `MAX_PARSE_DEPTH` containers MUST NOT be kept; it MUST be torn down without recursion, and the node MUST carry a builder-value defect, because builders are infallible (`D-result-only-api`) and a kept deep value would overflow the stack on clone, export or drop.
+- A value passed to `default`, `meta`, `example` or `literal` that is nested deeper than `MAX_PARSE_DEPTH` containers MUST NOT be kept; it MUST be torn down without recursion, and the node MUST carry a builder-value defect, because builders are infallible (`D-result-only-api-with-insert-recovery`) and a kept deep value would overflow the stack on clone, export or drop.
 - A node carrying a builder-value defect MUST reject every non-null value with `PARSE_DEPTH_EXCEEDED` and MUST take the fail-closed export of `json-schema`; `null` under `nullable` stays accepted.
 - An explicit `Null` value MUST NOT trigger `default`; `default` applies only when the value is absent.
 - For a missing field whose schema is a `lazy`, only the outer lazy's `default` and `optional` apply; the resolved inner schema's are not consulted, so such a field is required. This is an accepted deviation (`docs/bug.kanban.md`), not a binding rule.
@@ -74,7 +76,7 @@ None.
 
 **Delta / Replace** — constraints for the schema-only delta validation and the immutable-replace-and-revalidate operations:
 
-- Both operations MUST return `Result<ZerxValue, ZerxError>`; no throwing variant, no `safe*` or `try*` counterpart MUST exist (`D-result-only-api`).
+- Both operations MUST return `Result<ZerxValue, ZerxError>`; no throwing variant, no `safe*` or `try*` counterpart MUST exist (`D-result-only-api-with-insert-recovery`).
 - The addressing scheme MUST be JSON Pointer (RFC 6901): an empty string addresses the root; any non-empty pointer MUST begin with `'/'`; segments MUST be split on `'/'`; un-escaping MUST proceed `~1`→`'/'` then `~0`→`'~'` in this order. A non-empty pointer not starting with `'/'` MUST be rejected with `INVALID_POINTER`.
 - A `~` not followed by `0` or `1`, and an array or tuple index with a leading zero, MUST be rejected with `INVALID_POINTER`, as RFC 6901 does not admit them.
 - `parse_delta` MUST navigate the schema by kind only (no instance), then run `parse_present` against the located sub-schema. Navigation MUST be a closed per-kind dispatch over `SchemaKind` with no catch-all arm, so a future variant is a compile error until handled.
@@ -93,5 +95,5 @@ None.
 
 - `D-modifier-composition`
 - `D-lua-schema-directed`
-- `D-result-only-api`
+- `D-result-only-api-with-insert-recovery`
 - `D-strict-by-default`

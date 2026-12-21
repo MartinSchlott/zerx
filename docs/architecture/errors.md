@@ -18,7 +18,7 @@
 ## Provides to
 
 - `schema-core`: `ZerxError` (structured validation failure returned by the parse flow)
-- `value-model`: `ZerxError` (serialisation failure surfaced by the serde-in bridge)
+- `value-model`: `ZerxError` (structured serde bridge, map-editing and value-navigation failures)
 - `json-schema`: `ZerxError` (structured import failure)
 - `policy`: `ZerxError` (structured pipeline failure)
 - `lua`: `ZerxError` (structured validation failure returned by `validate_lua`)
@@ -54,4 +54,4 @@
 
 ## Related Decisions
 
-- `D-result-only-api`
+- `D-result-only-api-with-insert-recovery`

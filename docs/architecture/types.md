@@ -240,5 +240,5 @@ None.
 - `D-modifier-composition`
 - `D-buffer-fidelity`
 - `D-strict-by-default`
-- `D-result-only-api`
+- `D-result-only-api-with-insert-recovery`
 - `D-serde-foundation`
