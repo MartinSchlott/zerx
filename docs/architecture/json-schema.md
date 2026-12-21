@@ -44,8 +44,7 @@
 
 ### Profile `zerx-json-schema-import`
 
-- The profile `zerx-json-schema-import`, version `3.2.7`, MUST mean the import rules of this file as released in zerx 3.2.7, applied by `from_json_schema` with no policy and no strip disposition.
-- The unreleased working tree MUST additionally apply the non-progress cycle rejection below; released profile 3.2.7 accepted those cycles. This stricter rule MUST take profile effect only in the later release that names it.
+- The profile `zerx-json-schema-import`, version `3.3.0`, MUST mean the import rules of this file as released in zerx 3.3.0, applied by `from_json_schema` with no policy and no strip disposition.
 - The profile identifier is a citation name and MUST NOT be used as a `$schema` URI.
 - A profile version MUST be the zerx release whose rules it names; a later release MUST NOT be assumed to implement a profile version until this section names that release.
 - A schema document conforms to the profile only when that release's `from_json_schema` imports it without error; a document that release's import refuses is outside the profile, not partially supported.
@@ -271,7 +270,7 @@
 - All `$ref`s to the same `$defs` id MUST share one `lazy` instance (clones share one resolution cell), so re-export emits a single `$defs` entry per id.
 - Structural errors in a referenced `$defs` entry MUST be surfaced during the import, before `from_json_schema` returns; the thunk MUST only clone an already-resolved schema and MUST NOT fail.
 - A self- or mutual-reference detected during resolution MUST return the existing placeholder and NOT recurse; the completed import MUST still pass the cycle check below.
-- In the unreleased working tree, every reachable cycle of same-input edges alone MUST raise `IMPORT_UNSUPPORTED` before import returns, with a diagnostic identifying the cycle and failing schema path.
+- Every reachable cycle of same-input edges alone MUST raise `IMPORT_UNSUPPORTED` before import returns, with a diagnostic identifying the cycle and failing schema path.
 - `$ref`, `anyOf`, `oneOf` and nullable wrappers MUST count as same-input edges; consumed object fields (optional included), array/tuple elements and record values MUST count as sub-value descent.
 - Every cycle MUST contain sub-value descent; a progressing alternative or descent above an inner same-input cycle MUST NOT exempt that cycle.
 - Only schema child positions consumed by the import MUST contribute edges; unused definitions and annotation, default and example payloads MUST NOT contribute edges.
