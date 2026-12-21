@@ -123,10 +123,10 @@ the imported counterpart of the existing Lua missing-default case.
 
 | Area | Boundary | Concern | Perspectives |
 |---|---|---|---|
-| `value`, `value_de` | unit | `value-model` | ordered map editing, pointer navigation and RFC conformance, exact numeric conversion, strict kinds, typed roundtrip and borrowed deserialization conformance, serde bridge round-trip, type mapping, reserved number protocol and ordinary-struct fidelity, numeric rounding, serialization failures, nesting and serializer-call bounds |
+| `value`, `value_de` | unit | `value-model` | indexed ordered map editing against a reference model, index invariants after mixed edits and large-object construction, borrowed iterator/accessor storage identity, semantic equality/hash conformance and representation identity, borrowed map-deserializer storage identity, pointer navigation and RFC conformance, exact numeric conversion, strict kinds, typed roundtrip and borrowed deserialization conformance, serde bridge round-trip, type mapping, reserved number protocol and ordinary-struct fidelity, numeric rounding, serialization failures, nesting and serializer-call bounds |
 | `schema` | unit | `schema-core` | modifier composition, parse flow, lazy & cyclic schemas, `MAX_PARSE_DEPTH` boundary |
 | `delta` | unit | `schema-core` | `parse_delta` and `replace` happy path, partial-update semantics, failure modes |
-| `types` | unit | `types` | per-type happy & sad paths, validator boundaries (incl. `unique_items`), special-type composition, builder-value depth bound |
+| `types` | unit | `types` | per-type happy & sad paths, validator boundaries (incl. class-sensitive `unique_items`, forced hash collisions and shared literal/const/enum equality), integer-only discriminator dispatch, special-type composition, builder-value depth bound |
 | `ecma_regex` | unit | `types` | ECMA-262 dialect conformance, intersection semantics, refusal classification, nesting bound |
 | `json_schema` | unit | `json-schema` | export/import round-trip, draft 2020-12 conformance, `$defs`/`$ref`, `strip_unknown`, `uniqueItems`, document depth bound, error paths |
 | numeric feature fixture | integration / feature contract | `json-schema`, `value-model` | actual `arbitrary_precision` activation, numeric payloads, malformed/overflow refusal, upstream negative-zero and unchecked integer limitations |

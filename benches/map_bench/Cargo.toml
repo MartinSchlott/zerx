@@ -1,0 +1,13 @@
+[package]
+name = "zerx-map-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Benchmark-only package: keeps IndexMap out of the production dependency graph
+# until the map selection is confirmed.
+[workspace]
+
+[dependencies]
+zerx = { path = "../.." }
+indexmap = "2"

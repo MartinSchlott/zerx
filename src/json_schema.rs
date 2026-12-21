@@ -385,7 +385,7 @@ fn apply_annotations(
     // Step 5 — meta: skip reserved keys and already-set keys
     for (k, v) in m.meta.iter() {
         if !is_reserved(k) && !core.contains_key(k) {
-            core.insert(k.clone(), zerx_to_json(v));
+            core.insert(k.to_owned(), zerx_to_json(v));
         }
     }
 }
@@ -3104,7 +3104,10 @@ mod tests {
             (ZerxValue::Null, ZerxValue::Null) => {}
             (ZerxValue::Bool(a), ZerxValue::Bool(b)) => assert_eq!(a, b),
             (ZerxValue::String(a), ZerxValue::String(b)) => assert_eq!(a, b),
-            _ => panic!("variant mismatch: {actual:?} != {expected:?}"),
+            _ => assert!(
+                actual.is_identical(expected),
+                "variant mismatch: {actual:?} != {expected:?}"
+            ),
         }
     }
 
@@ -3241,15 +3244,19 @@ mod tests {
             "properties": {"a": {"type": "number", "default": 5}}
         }))
         .unwrap();
-        assert_eq!(
-            default_schema.validate(&serde_json::json!({})).unwrap(),
-            obj(&[("a", ZerxValue::U64(5))])
+        assert!(
+            default_schema
+                .validate(&serde_json::json!({}))
+                .unwrap()
+                .is_identical(&obj(&[("a", ZerxValue::U64(5))])),
+            "expected identical representation"
         );
-        assert_eq!(
+        assert!(
             default_schema
                 .validate(&serde_json::json!({"a": 7}))
-                .unwrap(),
-            obj(&[("a", ZerxValue::U64(7))])
+                .unwrap()
+                .is_identical(&obj(&[("a", ZerxValue::U64(7))])),
+            "expected identical representation"
         );
         let err = default_schema
             .validate(&serde_json::json!({"a": "x"}))
@@ -3350,14 +3357,35 @@ mod tests {
 
     #[test]
     fn import_embedded_number_enum_intersection_and_unique_items() {
+        // The float const matches the float enum member regardless of text form.
         let document = serde_json::from_str(r#"{"enum":[1.0,2],"const":1e0}"#).unwrap();
         let schema = from_json_schema(&document).unwrap();
         check_embedded_schema(&schema, "const", &ZerxValue::F64(1.0));
-        let document = serde_json::from_str(r#"{"const":[1,1.0],"uniqueItems":true}"#).unwrap();
+        // A float const does not intersect an integer-only member.
+        let document = serde_json::from_str(r#"{"enum":[1,2],"const":1.0}"#).unwrap();
         assert_eq!(
             from_json_schema(&document).unwrap_err().code,
             ErrorCode::IMPORT_UNSUPPORTED
         );
+        // Integer and float classes are distinct for uniqueness.
+        let document = serde_json::from_str(r#"{"const":[1,1.0],"uniqueItems":true}"#).unwrap();
+        let schema = from_json_schema(&document).unwrap();
+        check_embedded_schema(
+            &schema,
+            "const",
+            &ZerxValue::Array(vec![ZerxValue::U64(1), ZerxValue::F64(1.0)]),
+        );
+        for duplicate in [
+            r#"{"const":[1,1],"uniqueItems":true}"#,
+            r#"{"const":[1.0,1.0],"uniqueItems":true}"#,
+        ] {
+            let document = serde_json::from_str(duplicate).unwrap();
+            assert_eq!(
+                from_json_schema(&document).unwrap_err().code,
+                ErrorCode::IMPORT_UNSUPPORTED,
+                "{duplicate}"
+            );
+        }
     }
 
     #[test]
@@ -4132,23 +4160,28 @@ mod tests {
 
     // Literal value equality across numeric variants.
     #[test]
-    fn import_literal_accepts_equal_numeric_values() {
+    fn import_literal_numeric_equality_is_class_sensitive() {
         let const_one = from(serde_json::json!({"const": 1})).unwrap();
-        for value in [ZerxValue::I64(1), ZerxValue::U64(1), ZerxValue::F64(1.0)] {
+        for value in [ZerxValue::I64(1), ZerxValue::U64(1), ZerxValue::I128(1)] {
             assert!(
                 validate_zv(&const_one, value.clone()).is_ok(),
                 "const 1 rejected {value:?}"
             );
         }
+        let err = validate_zv(&const_one, ZerxValue::F64(1.0)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_LITERAL);
 
         let enum_num = from(serde_json::json!({"enum": [1, 2]})).unwrap();
-        for value in [ZerxValue::I64(2), ZerxValue::U64(2), ZerxValue::F64(2.0)] {
+        for value in [ZerxValue::I64(2), ZerxValue::U64(2), ZerxValue::I128(2)] {
             assert!(validate_zv(&enum_num, value).is_ok());
         }
+        assert!(validate_zv(&enum_num, ZerxValue::F64(2.0)).is_err());
 
         let const_float = from(serde_json::json!({"const": 1.0})).unwrap();
-        for value in [ZerxValue::I64(1), ZerxValue::U64(1), ZerxValue::F64(1.0)] {
-            assert!(validate_zv(&const_float, value).is_ok());
+        assert!(validate_zv(&const_float, ZerxValue::F64(1.0)).is_ok());
+        for value in [ZerxValue::I64(1), ZerxValue::U64(1)] {
+            let err = validate_zv(&const_float, value).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_LITERAL);
         }
 
         assert!(validate_zv(
@@ -4194,10 +4227,11 @@ mod tests {
         for value in [
             obj(&[("v", ZerxValue::I64(1))]),
             obj(&[("v", ZerxValue::U64(1))]),
-            obj(&[("v", ZerxValue::F64(1.0))]),
+            obj(&[("v", ZerxValue::I128(1))]),
         ] {
             assert!(validate_zv(&object_const, value).is_ok());
         }
+        assert!(validate_zv(&object_const, obj(&[("v", ZerxValue::F64(1.0))])).is_err());
         assert!(validate_zv(&object_const, obj(&[("v", ZerxValue::I64(2))])).is_err());
         assert!(validate_zv(&object_const, obj(&[])).is_err());
         assert!(validate_zv(
@@ -4208,16 +4242,27 @@ mod tests {
 
         let array_const = from(serde_json::json!({"const": [1, {"v": 2.0}]})).unwrap();
         for value in [
-            ZerxValue::Array(vec![ZerxValue::I64(1), obj(&[("v", ZerxValue::I64(2))])]),
-            ZerxValue::Array(vec![
-                ZerxValue::F64(1.0),
-                obj(&[("v", ZerxValue::F64(2.0))]),
-            ]),
-            ZerxValue::Array(vec![ZerxValue::U64(1), obj(&[("v", ZerxValue::U64(2))])]),
+            ZerxValue::Array(vec![ZerxValue::I64(1), obj(&[("v", ZerxValue::F64(2.0))])]),
+            ZerxValue::Array(vec![ZerxValue::U64(1), obj(&[("v", ZerxValue::F64(2.0))])]),
+            ZerxValue::Array(vec![ZerxValue::I128(1), obj(&[("v", ZerxValue::F64(2.0))])]),
         ] {
             assert!(validate_zv(&array_const, value).is_ok());
         }
-        // Unequal element, different length, and reordered array all stay strict.
+        // Element classes are distinct; unequal element, different length, and
+        // reordered array all stay strict.
+        assert!(validate_zv(
+            &array_const,
+            ZerxValue::Array(vec![
+                ZerxValue::F64(1.0),
+                obj(&[("v", ZerxValue::F64(2.0))]),
+            ])
+        )
+        .is_err());
+        assert!(validate_zv(
+            &array_const,
+            ZerxValue::Array(vec![ZerxValue::I64(1), obj(&[("v", ZerxValue::I64(2))])])
+        )
+        .is_err());
         assert!(validate_zv(
             &array_const,
             ZerxValue::Array(vec![ZerxValue::I64(1), obj(&[("v", ZerxValue::I64(3))])])
@@ -4274,24 +4319,18 @@ mod tests {
     #[test]
     fn import_literal_preserves_input_form() {
         let const_one = from(serde_json::json!({"const": 1})).unwrap();
-        assert_eq!(
-            validate_zv(&const_one, ZerxValue::I64(1)).unwrap(),
-            ZerxValue::I64(1)
-        );
-        assert_eq!(
-            validate_zv(&const_one, ZerxValue::F64(1.0)).unwrap(),
-            ZerxValue::F64(1.0)
-        );
+        assert!(validate_zv(&const_one, ZerxValue::U64(1))
+            .unwrap()
+            .is_identical(&ZerxValue::U64(1)));
+        let const_float = from(serde_json::json!({"const": 1.0})).unwrap();
+        assert!(validate_zv(&const_float, ZerxValue::F64(1.0))
+            .unwrap()
+            .is_identical(&ZerxValue::F64(1.0)));
 
         let object_const = from(serde_json::json!({"const": {"a": 1, "b": 2}})).unwrap();
         let input = obj(&[("b", ZerxValue::I64(2)), ("a", ZerxValue::I64(1))]);
         let output = validate_zv(&object_const, input).unwrap();
-        let keys: Vec<&str> = output
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect();
+        let keys: Vec<&str> = output.as_object().unwrap().iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["b", "a"]);
     }
 
@@ -4314,7 +4353,7 @@ mod tests {
     }
 
     #[test]
-    fn import_discriminated_union_accepts_integral_float_discriminant() {
+    fn import_discriminated_union_integer_discriminant_dispatch_and_float_refusal() {
         let schema = from(serde_json::json!({
             "oneOf": [
                 {"type":"object","properties":{"k":{"const":1},"a":{"type":"string"}},"required":["k","a"],"additionalProperties":false},
@@ -4328,23 +4367,36 @@ mod tests {
         for (k, expected) in [
             (ZerxValue::I64(1), ZerxValue::I64(1)),
             (ZerxValue::U64(1), ZerxValue::U64(1)),
-            (ZerxValue::F64(1.0), ZerxValue::F64(1.0)),
+            (ZerxValue::I128(1), ZerxValue::I128(1)),
         ] {
             let out = validate_zv(
                 &schema,
                 obj(&[("k", k), ("a", ZerxValue::String("x".to_string()))]),
             )
             .unwrap();
-            assert_eq!(out.as_object().unwrap().get("k"), Some(&expected));
+            assert!(out
+                .as_object()
+                .unwrap()
+                .get("k")
+                .unwrap()
+                .is_identical(&expected));
         }
 
-        for k in [ZerxValue::F64(3.0), ZerxValue::F64(1.5)] {
+        // Integral and fractional floats fail directly at the discriminator
+        // path, before the integer branch literal could reject them.
+        for k in [
+            ZerxValue::F64(1.0),
+            ZerxValue::F64(2.0),
+            ZerxValue::F64(3.0),
+            ZerxValue::F64(1.5),
+        ] {
             let err = validate_zv(
                 &schema,
-                obj(&[("k", k), ("a", ZerxValue::String("x".to_string()))]),
+                obj(&[("k", k.clone()), ("a", ZerxValue::String("x".to_string()))]),
             )
             .unwrap_err();
-            assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT);
+            assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT, "{k:?}");
+            assert!(err.path.is_empty(), "{k:?}");
         }
     }
 
@@ -4364,6 +4416,8 @@ mod tests {
         assert!(exported.get("x-oneOf").is_none());
         assert!(exported.get("discriminator").is_none());
 
+        // The fallback oneOf keeps literal equality: only the float class
+        // matches the float constants, so integer inputs no longer match.
         assert!(validate_zv(
             &schema,
             obj(&[
@@ -4371,12 +4425,20 @@ mod tests {
                 ("a", ZerxValue::String("x".to_string()))
             ])
         )
-        .is_ok());
+        .is_err());
         assert!(validate_zv(
             &schema,
             obj(&[
                 ("k", ZerxValue::F64(1.0)),
                 ("a", ZerxValue::String("x".to_string()))
+            ])
+        )
+        .is_ok());
+        assert!(validate_zv(
+            &schema,
+            obj(&[
+                ("k", ZerxValue::F64(2.0)),
+                ("b", ZerxValue::String("x".to_string()))
             ])
         )
         .is_ok());
@@ -4914,7 +4976,14 @@ mod tests {
         }))
         .unwrap();
         let out = validate_zv(&defaulted, obj(&[])).unwrap();
-        assert_eq!(out.as_object().unwrap().get("sig"), Some(&ZerxValue::Null));
+        assert!(
+            out.as_object()
+                .unwrap()
+                .get("sig")
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
+        );
 
         // The root nullable `$ref` accepts null and a valid S.
         let root = from(serde_json::json!({
@@ -4922,9 +4991,11 @@ mod tests {
             "$defs": s_defs()
         }))
         .unwrap();
-        assert_eq!(
-            validate_zv(&root, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&root, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
         assert!(validate_zv(
             &root,
@@ -4946,9 +5017,11 @@ mod tests {
             "$defs": {"S2": {"type": ["object", "null"], "properties": {}}}
         }))
         .unwrap();
-        assert_eq!(
-            validate_zv(&nullable_def, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&nullable_def, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
     }
 
@@ -4960,9 +5033,11 @@ mod tests {
             .into();
         let exported = s.to_json_schema();
         let reimported = from(exported).unwrap();
-        assert_eq!(
-            validate_zv(&reimported, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&reimported, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
         assert!(validate_zv(
             &reimported,
@@ -4980,9 +5055,11 @@ mod tests {
         ] {
             let schema = from(schema_json).unwrap();
             assert!(validate_zv(&schema, ZerxValue::String("a".to_string())).is_ok());
-            assert_eq!(
-                validate_zv(&schema, ZerxValue::Null).unwrap(),
-                ZerxValue::Null
+            assert!(
+                validate_zv(&schema, ZerxValue::Null)
+                    .unwrap()
+                    .is_identical(&ZerxValue::Null),
+                "expected identical representation"
             );
             assert_eq!(
                 validate_zv(&schema, ZerxValue::I64(5)).unwrap_err().code,
@@ -4992,9 +5069,11 @@ mod tests {
 
         let integer = from(serde_json::json!({"type": ["integer", "null"]})).unwrap();
         assert!(validate_zv(&integer, ZerxValue::I64(3)).is_ok());
-        assert_eq!(
-            validate_zv(&integer, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&integer, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
         assert_eq!(
             validate_zv(&integer, ZerxValue::String("x".to_string()))
@@ -5008,9 +5087,11 @@ mod tests {
         let min_len =
             from(serde_json::json!({"type": ["string", "null"], "minLength": 2})).unwrap();
         assert!(validate_zv(&min_len, ZerxValue::String("a".to_string())).is_err());
-        assert_eq!(
-            validate_zv(&min_len, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&min_len, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
 
         let array_items = from(serde_json::json!({
@@ -5018,9 +5099,11 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_zv(&array_items, ZerxValue::Array(vec![ZerxValue::I64(1)])).is_err());
-        assert_eq!(
-            validate_zv(&array_items, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&array_items, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
 
         let strict_obj = from(serde_json::json!({
@@ -5030,16 +5113,20 @@ mod tests {
         }))
         .unwrap();
         assert!(validate_zv(&strict_obj, obj(&[("b", ZerxValue::I64(1))])).is_err());
-        assert_eq!(
-            validate_zv(&strict_obj, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&strict_obj, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
 
         let nullable_buffer =
             from(serde_json::json!({"type": ["string", "null"], "format": "buffer"})).unwrap();
-        assert_eq!(
-            validate_zv(&nullable_buffer, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&nullable_buffer, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
         assert_eq!(
             js(&nullable_buffer)["anyOf"][0]["format"],
@@ -5119,7 +5206,11 @@ mod tests {
         );
 
         let integral = from(serde_json::json!({"type": "integer", "enum": [1, 2.0]})).unwrap();
-        assert!(validate_zv(&integral, ZerxValue::I64(2)).is_ok());
+        assert!(validate_zv(&integral, ZerxValue::I64(1)).is_ok());
+        // The only member equal to integer 2 is the float member 2.0, so an
+        // integer input no longer matches the enum.
+        assert!(validate_zv(&integral, ZerxValue::I64(2)).is_err());
+        assert!(validate_zv(&integral, ZerxValue::U64(2)).is_err());
 
         let number_const = from(serde_json::json!({"type": "number", "const": 3})).unwrap();
         assert!(validate_zv(&number_const, ZerxValue::I64(3)).is_ok());
@@ -5135,9 +5226,11 @@ mod tests {
 
         let with_null =
             from(serde_json::json!({"type": ["string", "null"], "enum": ["a", null]})).unwrap();
-        assert_eq!(
-            validate_zv(&with_null, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&with_null, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
     }
 
@@ -5217,6 +5310,42 @@ mod tests {
         );
     }
 
+    // Enum membership and enum/const intersection use the shared semantic
+    // equality: integers and floats are distinct classes, integer widths are one.
+    #[test]
+    fn import_enum_const_equality_is_class_sensitive() {
+        let enum_mixed = from(serde_json::json!({"enum": [1, 2.0]})).unwrap();
+        assert!(validate_zv(&enum_mixed, ZerxValue::I64(1)).is_ok());
+        assert!(validate_zv(&enum_mixed, ZerxValue::U64(1)).is_ok());
+        assert!(validate_zv(&enum_mixed, ZerxValue::F64(2.0)).is_ok());
+        assert!(validate_zv(&enum_mixed, ZerxValue::I64(2)).is_err());
+        assert!(validate_zv(&enum_mixed, ZerxValue::U64(2)).is_err());
+
+        let enum_float_first = from(serde_json::json!({"enum": [1.0, 2]})).unwrap();
+        assert!(validate_zv(&enum_float_first, ZerxValue::F64(1.0)).is_ok());
+        assert!(validate_zv(&enum_float_first, ZerxValue::I64(1)).is_err());
+        assert!(validate_zv(&enum_float_first, ZerxValue::U64(2)).is_ok());
+
+        let intersected = from(serde_json::json!({"enum": [1.0, 2], "const": 1e0})).unwrap();
+        assert!(validate_zv(&intersected, ZerxValue::F64(1.0)).is_ok());
+        assert!(validate_zv(&intersected, ZerxValue::I64(1)).is_err());
+
+        assert_eq!(
+            code_of(serde_json::json!({"enum": [1, 2], "const": 1.0})),
+            ErrorCode::IMPORT_UNSUPPORTED
+        );
+        assert_eq!(
+            code_of(serde_json::json!({"enum": [1.0, 2], "const": 1})),
+            ErrorCode::IMPORT_UNSUPPORTED
+        );
+
+        assert!(from(serde_json::json!({"const": [1, 1.0], "uniqueItems": true})).is_ok());
+        assert_eq!(
+            code_of(serde_json::json!({"const": [1, 1], "uniqueItems": true})),
+            ErrorCode::IMPORT_UNSUPPORTED
+        );
+    }
+
     // An imported `jsonschema` marker rejects non-objects.
     #[test]
     fn import_jsonschema_marker_rejects_non_objects() {
@@ -5236,9 +5365,11 @@ mod tests {
 
         let nullable =
             from(serde_json::json!({"type": ["object", "null"], "format": "jsonschema"})).unwrap();
-        assert_eq!(
-            validate_zv(&nullable, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&nullable, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
         assert_eq!(
             validate_zv(&nullable, ZerxValue::I64(5)).unwrap_err().code,
@@ -5323,9 +5454,11 @@ mod tests {
             "anyOf": [{"type": "object", "properties": {}}, {"type": "null"}]
         }))
         .unwrap();
-        assert_eq!(
-            validate_zv(&nullable_union, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&nullable_union, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
     }
 
@@ -5852,9 +5985,11 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {"a": {"type": "string", "default": "x"}}}),
         )
         .unwrap();
-        assert_eq!(
-            validate_zv(&s, obj(&[])).unwrap(),
-            obj(&[("a", ZerxValue::String("x".into()))])
+        assert!(
+            validate_zv(&s, obj(&[]))
+                .unwrap()
+                .is_identical(&obj(&[("a", ZerxValue::String("x".into()))])),
+            "expected identical representation"
         );
     }
 
@@ -6388,9 +6523,11 @@ mod tests {
             "uniqueItems": true
         }))
         .unwrap();
-        assert_eq!(
-            validate_zv(&schema, ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            validate_zv(&schema, ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
         assert_eq!(
             validate_zv(

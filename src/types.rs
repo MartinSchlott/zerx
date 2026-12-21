@@ -3,7 +3,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 
 use crate::schema::{BuilderInner, Schema, SchemaKind, Validator, MAX_PARSE_DEPTH};
@@ -857,173 +857,37 @@ fn discriminant_key(value: &ZerxValue) -> Option<DiscriminantKey> {
     }
 }
 
-// An argument-side integral float keys as its integer; float literals stay
-// non-keyable so the schema-side key space is unchanged.
-pub(crate) fn float_discriminant_key(value: f64) -> Option<DiscriminantKey> {
-    const TWO_POW_127: f64 = 170141183460469231731687303715884105728.0;
-    if value.is_finite() && value.fract() == 0.0 && (-TWO_POW_127..TWO_POW_127).contains(&value) {
-        Some(DiscriminantKey::Int(value as i128))
-    } else {
-        None
-    }
-}
-
-fn exact_integer_form(value: &ZerxValue) -> Option<(bool, u128)> {
-    match value {
-        ZerxValue::I64(n) => Some((*n < 0, u128::from(n.unsigned_abs()))),
-        ZerxValue::I128(n) => Some((*n < 0, n.unsigned_abs())),
-        ZerxValue::U64(n) => Some((false, u128::from(*n))),
-        ZerxValue::U128(n) => Some((false, *n)),
-        ZerxValue::F64(f) => {
-            const TWO_POW_128: f64 = 340282366920938463463374607431768211456.0;
-            if f.is_finite() && f.fract() == 0.0 && f.abs() < TWO_POW_128 {
-                Some((*f < 0.0, f.abs() as u128))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-// JSON Schema literal equality: numbers by exact value across variants, never
-// through a lossy f64 conversion; object key order irrelevant. Everything else
-// stays variant-strict. The comparison is iterative because both operands can
-// be arbitrary input values: recursing per nesting level would overflow the
-// stack before the parse flow's depth guard ever sees them.
+// JSON Schema literal equality is the shared semantic value equality, so
+// literal, const, enum and uniqueness consumers cannot diverge.
 pub(crate) fn literal_eq(value: &ZerxValue, constant: &ZerxValue) -> bool {
-    let mut stack: Vec<(&ZerxValue, &ZerxValue)> = vec![(value, constant)];
-    while let Some((a, b)) = stack.pop() {
-        match (a, b) {
-            (ZerxValue::Array(x), ZerxValue::Array(y)) => {
-                if x.len() != y.len() {
-                    return false;
-                }
-                for (xe, ye) in x.iter().zip(y.iter()) {
-                    stack.push((xe, ye));
-                }
-            }
-            (ZerxValue::Object(x), ZerxValue::Object(y)) => {
-                if x.len() != y.len() {
-                    return false;
-                }
-                for (key, xv) in x.iter() {
-                    match y.get(key) {
-                        Some(yv) => stack.push((xv, yv)),
-                        None => return false,
-                    }
-                }
-            }
-            (ZerxValue::F64(x), ZerxValue::F64(y)) => {
-                if x != y {
-                    return false;
-                }
-            }
-            _ => match (exact_integer_form(a), exact_integer_form(b)) {
-                (Some(x), Some(y)) => {
-                    if x != y {
-                        return false;
-                    }
-                }
-                _ => {
-                    if a != b {
-                        return false;
-                    }
-                }
-            },
-        }
-    }
-    true
+    crate::value::value_eq(value, constant)
 }
 
-// Elements are bucketed by a hash consistent with `literal_eq`: values it
-// calls equal hash equally. The hash descends at most `UNIQUE_HASH_DEPTH`
-// levels — beyond that a container contributes only its tag and length — so
-// hashing is bounded-recursion even on arbitrarily deep inputs.
-const UNIQUE_HASH_DEPTH: usize = 32;
-
-fn unique_hash(
-    value: &ZerxValue,
-    depth: usize,
-    state: &std::collections::hash_map::RandomState,
-) -> u64 {
+// Uniqueness buckets reuse the shared value hash; collisions are always
+// resolved by `literal_eq` (semantic equality), never by hash alone.
+fn unique_hash(value: &ZerxValue, state: &std::collections::hash_map::RandomState) -> u64 {
     let mut h = state.build_hasher();
-    hash_value(value, depth, state, &mut h);
+    crate::value::hash_value_bounded(value, 0, &mut h);
     h.finish()
-}
-
-fn hash_value(
-    value: &ZerxValue,
-    depth: usize,
-    state: &std::collections::hash_map::RandomState,
-    h: &mut impl Hasher,
-) {
-    match value {
-        ZerxValue::Null => 0u8.hash(h),
-        ZerxValue::Bool(b) => {
-            1u8.hash(h);
-            b.hash(h);
-        }
-        ZerxValue::I64(_)
-        | ZerxValue::U64(_)
-        | ZerxValue::I128(_)
-        | ZerxValue::U128(_)
-        | ZerxValue::F64(_) => {
-            2u8.hash(h);
-            match exact_integer_form(value) {
-                Some((negative, magnitude)) => {
-                    negative.hash(h);
-                    magnitude.hash(h);
-                }
-                // Only a fractional, non-finite, or >= 2^128 float lands here.
-                None => {
-                    if let ZerxValue::F64(f) = value {
-                        f.to_bits().hash(h);
-                    }
-                }
-            }
-        }
-        ZerxValue::String(s) => {
-            3u8.hash(h);
-            s.hash(h);
-        }
-        ZerxValue::Bytes(b) => {
-            4u8.hash(h);
-            b.hash(h);
-        }
-        ZerxValue::Array(a) => {
-            5u8.hash(h);
-            a.len().hash(h);
-            if depth < UNIQUE_HASH_DEPTH {
-                for item in a {
-                    unique_hash(item, depth + 1, state).hash(h);
-                }
-            }
-        }
-        ZerxValue::Object(map) => {
-            6u8.hash(h);
-            map.len().hash(h);
-            if depth < UNIQUE_HASH_DEPTH {
-                let mut combined = 0u64;
-                for (key, val) in map.iter() {
-                    let mut entry = state.build_hasher();
-                    key.hash(&mut entry);
-                    unique_hash(val, depth + 1, state).hash(&mut entry);
-                    combined = combined.wrapping_add(entry.finish());
-                }
-                combined.hash(h);
-            }
-        }
-    }
 }
 
 /// The first duplicate pair `(i, j)`, `i < j`: `j` is the smallest index with
 /// an earlier equal element and `i` the smallest earlier index equal to it.
 pub(crate) fn first_duplicate(items: &[ZerxValue]) -> Option<(usize, usize)> {
     let state = std::collections::hash_map::RandomState::new();
+    first_duplicate_with(items, |item| unique_hash(item, &state))
+}
+
+// Bucket hashing is only a filter: every candidate in a bucket is checked with
+// semantic equality, so a forced hash collision never invents or hides a
+// duplicate. The hash function is injectable for that collision path.
+fn first_duplicate_with<F: Fn(&ZerxValue) -> u64>(
+    items: &[ZerxValue],
+    hash: F,
+) -> Option<(usize, usize)> {
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     for (j, item) in items.iter().enumerate() {
-        let bucket = buckets.entry(unique_hash(item, 0, &state)).or_default();
+        let bucket = buckets.entry(hash(item)).or_default();
         for &i in bucket.iter() {
             if literal_eq(&items[i], item) {
                 return Some((i, j));
@@ -1176,7 +1040,7 @@ pub(crate) fn parse_object(
                     )
                     .expected("property not in schema")
                     .received(type_tag(val)),
-                    key.clone(),
+                    key.to_owned(),
                 ));
             }
         }
@@ -1209,7 +1073,7 @@ pub(crate) fn parse_object(
                 continue;
             }
             if !body.shape.iter().any(|(k, _)| k == key) {
-                output.insert(key.clone(), val.clone());
+                output.insert(key.to_owned(), val.clone());
             }
         }
     }
@@ -1250,8 +1114,8 @@ pub(crate) fn parse_record(
     let mut output = crate::Map::new();
     for (key, val) in input.iter() {
         match value_schema.parse_present(val, ctx) {
-            Ok(v) => output.insert(key.clone(), v),
-            Err(e) => return Err(prefix_path(e, key.clone())),
+            Ok(v) => output.insert(key.to_owned(), v),
+            Err(e) => return Err(prefix_path(e, key.to_owned())),
         }
     }
     Ok(ZerxValue::Object(output))
@@ -1364,10 +1228,7 @@ pub(crate) fn parse_discriminated_union(
         }
     };
 
-    let disc_key = match disc_value {
-        ZerxValue::F64(f) => float_discriminant_key(*f),
-        _ => discriminant_key(disc_value),
-    };
+    let disc_key = discriminant_key(disc_value);
     let disc_key = match disc_key {
         Some(k) => k,
         None => {
@@ -2319,9 +2180,13 @@ mod tests {
     #[test]
     fn multiline_is_meta_hint() {
         let b = string().multiline(3);
-        assert_eq!(
-            b.0.modifiers.meta.get("x-ui-multiline"),
-            Some(&ZerxValue::U64(3))
+        assert!(
+            b.0.modifiers
+                .meta
+                .get("x-ui-multiline")
+                .unwrap()
+                .is_identical(&ZerxValue::U64(3)),
+            "expected identical representation"
         );
         assert_eq!(b.0.validators.len(), 0);
         // still validates successfully
@@ -2655,12 +2520,7 @@ mod tests {
 
         // Key order: "a" at first-occurrence position (0), "b" at position 1
         let ok = o.validate(&serde_json::json!({"a": 1, "b": 2})).unwrap();
-        let keys: Vec<&str> = ok
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect();
+        let keys: Vec<&str> = ok.as_object().unwrap().iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["a", "b"]);
 
         // Shape has only two entries (the duplicate was merged)
@@ -2689,7 +2549,10 @@ mod tests {
 
         let ok = val(o, &JustA { a: 1 }).unwrap();
         let map = ok.as_object().unwrap();
-        assert_eq!(map.get("a"), Some(&ZerxValue::I64(1)));
+        assert!(
+            map.get("a").unwrap().is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
         assert_eq!(map.len(), 1);
     }
 
@@ -2710,12 +2573,14 @@ mod tests {
         assert!(map.get("a").is_some());
         assert!(map.get("extra").is_some());
         // Key order: shape first, then passthrough
-        let keys: Vec<&str> = map.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = map.iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["a", "extra"]);
         // Extra field preserved verbatim
-        assert_eq!(
-            map.get("extra"),
-            Some(&ZerxValue::from_serialize(&json!("x")).unwrap())
+        assert!(
+            map.get("extra")
+                .unwrap()
+                .is_identical(&ZerxValue::from_serialize(&json!("x")).unwrap()),
+            "expected identical representation"
         );
     }
 
@@ -2787,8 +2652,14 @@ mod tests {
             map.get("a").is_none(),
             "optional absent field should be omitted"
         );
-        assert_eq!(map.get("b"), Some(&ZerxValue::I64(5)));
-        assert_eq!(map.get("c"), Some(&ZerxValue::I64(1)));
+        assert!(
+            map.get("b").unwrap().is_identical(&ZerxValue::I64(5)),
+            "expected identical representation"
+        );
+        assert!(
+            map.get("c").unwrap().is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
 
         // Missing required field
         let schema2 = object([
@@ -2935,32 +2806,43 @@ mod tests {
     fn literal_eq_boundaries() {
         let two_127: f64 = 2f64.powi(127);
 
-        // i128::MIN is exactly -2^127.
+        // Integers compare within one exact class across width and sign.
+        assert!(literal_eq(&ZerxValue::I64(-1), &ZerxValue::I128(-1)));
         assert!(literal_eq(
+            &ZerxValue::U64(u64::MAX),
+            &ZerxValue::U128(u128::from(u64::MAX))
+        ));
+        assert!(literal_eq(
+            &ZerxValue::I128(i128::MIN),
+            &ZerxValue::I128(i128::MIN)
+        ));
+        assert!(literal_eq(
+            &ZerxValue::U128(u128::MAX),
+            &ZerxValue::U128(u128::MAX)
+        ));
+
+        // Integers and floats are separate classes even at equal magnitude.
+        assert!(!literal_eq(
             &ZerxValue::I128(i128::MIN),
             &ZerxValue::F64(-two_127)
         ));
-        assert!(literal_eq(
+        assert!(!literal_eq(
             &ZerxValue::F64(-two_127),
             &ZerxValue::I128(i128::MIN)
         ));
-
-        // 2^128 is out of f64 integer range: no integer form, so strict inequality.
         assert!(!literal_eq(
             &ZerxValue::U128(u128::MAX),
             &ZerxValue::F64(2f64.powi(128))
         ));
-
-        // 2^127 is representable on both sides.
-        assert!(literal_eq(
+        assert!(!literal_eq(
             &ZerxValue::U128(1u128 << 127),
             &ZerxValue::F64(two_127)
         ));
 
-        // Signed zero compares equal to itself and to integer zero.
+        // Signed zero compares equal to itself; integer zero is another class.
         assert!(literal_eq(&ZerxValue::F64(0.0), &ZerxValue::F64(-0.0)));
-        assert!(literal_eq(&ZerxValue::I64(0), &ZerxValue::F64(-0.0)));
-        assert!(literal_eq(&ZerxValue::F64(0.0), &ZerxValue::I64(0)));
+        assert!(!literal_eq(&ZerxValue::I64(0), &ZerxValue::F64(-0.0)));
+        assert!(!literal_eq(&ZerxValue::F64(0.0), &ZerxValue::I64(0)));
 
         // NaN equals nothing; infinities equal themselves.
         let nan = ZerxValue::F64(f64::NAN);
@@ -2970,17 +2852,28 @@ mod tests {
     }
 
     #[test]
-    fn zerx_value_partial_eq_stays_variant_strict() {
-        assert_ne!(ZerxValue::I64(1), ZerxValue::U64(1));
+    fn zerx_value_partial_eq_is_semantic() {
+        assert_eq!(ZerxValue::I64(1), ZerxValue::U64(1));
+        assert_eq!(ZerxValue::I64(-1), ZerxValue::I128(-1));
         assert_ne!(ZerxValue::I64(1), ZerxValue::F64(1.0));
 
         let mut a = crate::Map::new();
         a.insert("a", ZerxValue::I64(1));
         a.insert("b", ZerxValue::I64(2));
         let mut b = crate::Map::new();
-        b.insert("b", ZerxValue::I64(2));
-        b.insert("a", ZerxValue::I64(1));
-        assert_ne!(ZerxValue::Object(a), ZerxValue::Object(b));
+        b.insert("b", ZerxValue::U64(2));
+        b.insert("a", ZerxValue::U64(1));
+        assert_eq!(ZerxValue::Object(a.clone()), ZerxValue::Object(b.clone()));
+        // Identity keeps both the representation class and insertion order.
+        assert!(!ZerxValue::Object(a).is_identical(&ZerxValue::Object(b.clone())));
+        assert!(
+            !ZerxValue::Object(b.clone()).is_identical(&ZerxValue::Object(crate::Map::from_iter(
+                [
+                    ("a".to_string(), ZerxValue::U64(1)),
+                    ("b".to_string(), ZerxValue::U64(2)),
+                ]
+            )))
+        );
     }
 
     #[test]
@@ -2991,21 +2884,446 @@ mod tests {
     }
 
     #[test]
-    fn float_discriminant_key_boundaries() {
-        let two_127: f64 = 2f64.powi(127);
-        assert!(float_discriminant_key(-two_127) == Some(DiscriminantKey::Int(i128::MIN)));
-        // 2^127 is outside the i128 range and must not saturate to i128::MAX.
-        assert!(float_discriminant_key(two_127).is_none());
+    fn discriminator_integer_widths_dispatch_and_float_inputs_refuse() {
+        fn input(k: ZerxValue) -> ZerxValue {
+            let mut map = crate::Map::new();
+            map.insert("k", k);
+            map.insert("payload", ZerxValue::String("x".to_string()));
+            ZerxValue::Object(map)
+        }
+        let schema: Schema = discriminated_union(
+            "k",
+            [
+                object([("k", literal(-1i64).into()), ("payload", string().into())]).into(),
+                object([
+                    ("k", literal(u64::MAX).into()),
+                    ("payload", string().into()),
+                ])
+                .into(),
+            ],
+        )
+        .into();
 
-        // The next representable float below -2^127 is out of range.
-        let below = f64::from_bits((-two_127).to_bits() + 1);
-        assert!(below < -two_127);
-        assert!(float_discriminant_key(below).is_none());
+        // Integer arguments across widths keep dispatching by lossless keys.
+        for k in [
+            ZerxValue::I64(-1),
+            ZerxValue::I128(-1),
+            ZerxValue::U64(u64::MAX),
+            ZerxValue::U128(u128::from(u64::MAX)),
+        ] {
+            assert!(
+                schema
+                    .parse_present(&input(k.clone()), &mut ParseContext::new())
+                    .is_ok(),
+                "integer discriminator {k:?} must dispatch"
+            );
+        }
 
-        assert!(float_discriminant_key(f64::NAN).is_none());
-        assert!(float_discriminant_key(f64::INFINITY).is_none());
-        assert!(float_discriminant_key(f64::NEG_INFINITY).is_none());
-        assert!(float_discriminant_key(1.5).is_none());
+        // Integral and fractional floats fail directly at the discriminator
+        // path, before any branch literal validation.
+        for k in [
+            ZerxValue::F64(-1.0),
+            ZerxValue::F64(u64::MAX as f64),
+            ZerxValue::F64(1.5),
+            ZerxValue::F64(f64::NAN),
+        ] {
+            let err = schema
+                .parse_present(&input(k.clone()), &mut ParseContext::new())
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT, "{k:?}");
+            assert_eq!(err.path, Vec::<String>::new(), "{k:?}");
+            assert_eq!(err.received.as_deref(), Some("number"), "{k:?}");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Semantic equality, identity and hash conformance matrices
+    // ------------------------------------------------------------------
+
+    fn map_value(entries: &[(&str, ZerxValue)]) -> ZerxValue {
+        let mut map = crate::Map::new();
+        for (key, value) in entries {
+            map.insert(*key, value.clone());
+        }
+        ZerxValue::Object(map)
+    }
+
+    fn conformance_hash(value: &ZerxValue) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut h);
+        h.finish()
+    }
+
+    fn contains_nan(value: &ZerxValue) -> bool {
+        let mut stack = vec![value];
+        while let Some(v) = stack.pop() {
+            match v {
+                ZerxValue::F64(f) if f.is_nan() => return true,
+                ZerxValue::Array(items) => stack.extend(items.iter()),
+                ZerxValue::Object(map) => {
+                    for (_, child) in map.iter() {
+                        stack.push(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn zerx_to_json(value: &ZerxValue) -> Option<serde_json::Value> {
+        use serde_json::Value;
+        Some(match value {
+            ZerxValue::Null => Value::Null,
+            ZerxValue::Bool(b) => Value::Bool(*b),
+            ZerxValue::I64(n) => Value::Number((*n).into()),
+            ZerxValue::U64(n) => Value::Number((*n).into()),
+            ZerxValue::I128(n) => Value::Number(i64::try_from(*n).ok()?.into()),
+            ZerxValue::U128(n) => Value::Number(u64::try_from(*n).ok()?.into()),
+            ZerxValue::F64(f) => Value::Number(serde_json::Number::from_f64(*f)?),
+            ZerxValue::String(s) => Value::String(s.clone()),
+            ZerxValue::Bytes(_) => return None,
+            ZerxValue::Array(items) => {
+                Value::Array(items.iter().map(zerx_to_json).collect::<Option<Vec<_>>>()?)
+            }
+            ZerxValue::Object(map) => {
+                let mut object = serde_json::Map::new();
+                for (key, child) in map.iter() {
+                    object.insert(key.to_owned(), zerx_to_json(child)?);
+                }
+                Value::Object(object)
+            }
+        })
+    }
+
+    fn equality_corpus() -> Vec<ZerxValue> {
+        let n53 = 1u64 << 53;
+        let map_ab = map_value(&[
+            ("a", ZerxValue::I64(1)),
+            (
+                "b",
+                ZerxValue::Array(vec![ZerxValue::I64(2), ZerxValue::F64(2.0)]),
+            ),
+        ]);
+        let map_ba = map_value(&[
+            (
+                "b",
+                ZerxValue::Array(vec![ZerxValue::U64(2), ZerxValue::F64(2.0)]),
+            ),
+            ("a", ZerxValue::U64(1)),
+        ]);
+        let nested_order_a = map_value(&[(
+            "outer",
+            map_value(&[
+                (
+                    "x",
+                    ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]),
+                ),
+                ("y", ZerxValue::Bytes(b"ab".to_vec())),
+            ]),
+        )]);
+        let nested_order_b = map_value(&[(
+            "outer",
+            map_value(&[
+                ("y", ZerxValue::Bytes(b"ab".to_vec())),
+                (
+                    "x",
+                    ZerxValue::Array(vec![ZerxValue::U64(1), ZerxValue::U64(2)]),
+                ),
+            ]),
+        )]);
+        let nan_bits_a = ZerxValue::F64(f64::from_bits(0x7ff8_0000_0000_0001));
+        let nan_bits_b = ZerxValue::F64(f64::from_bits(0x7ff8_0000_0000_0002));
+        vec![
+            ZerxValue::Null,
+            ZerxValue::Bool(false),
+            ZerxValue::Bool(true),
+            ZerxValue::I64(0),
+            ZerxValue::I64(1),
+            ZerxValue::I64(-1),
+            ZerxValue::I64(i64::MIN),
+            ZerxValue::I64(i64::MAX),
+            ZerxValue::U64(0),
+            ZerxValue::U64(1),
+            ZerxValue::U64(n53 - 1),
+            ZerxValue::U64(n53),
+            ZerxValue::U64(n53 + 1),
+            ZerxValue::U64(n53 + 2),
+            ZerxValue::U64(u64::MAX),
+            ZerxValue::I128(-1),
+            ZerxValue::I128(1),
+            ZerxValue::I128(i128::MIN),
+            ZerxValue::I128(i128::MAX),
+            ZerxValue::U128(0),
+            ZerxValue::U128(1),
+            ZerxValue::U128(u128::MAX),
+            ZerxValue::F64(0.0),
+            ZerxValue::F64(-0.0),
+            ZerxValue::F64(1.0),
+            ZerxValue::F64(-1.0),
+            ZerxValue::F64(1.5),
+            ZerxValue::F64(2.0),
+            ZerxValue::F64(n53 as f64),
+            ZerxValue::F64((n53 + 2) as f64),
+            ZerxValue::F64(f64::INFINITY),
+            ZerxValue::F64(f64::NEG_INFINITY),
+            ZerxValue::F64(f64::NAN),
+            nan_bits_a,
+            nan_bits_b,
+            ZerxValue::F64(f64::from_bits(1)),
+            ZerxValue::String(String::new()),
+            ZerxValue::String("a".to_string()),
+            ZerxValue::String("1".to_string()),
+            ZerxValue::Bytes(Vec::new()),
+            ZerxValue::Bytes(vec![1]),
+            ZerxValue::Bytes(b"a".to_vec()),
+            ZerxValue::Bytes(b"1".to_vec()),
+            ZerxValue::Array(Vec::new()),
+            ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]),
+            ZerxValue::Array(vec![ZerxValue::I64(2), ZerxValue::I64(1)]),
+            ZerxValue::Array(vec![ZerxValue::U64(1), ZerxValue::U64(2)]),
+            ZerxValue::Array(vec![ZerxValue::F64(1.0), ZerxValue::I64(2)]),
+            ZerxValue::Array(vec![
+                ZerxValue::Array(vec![ZerxValue::I64(1)]),
+                ZerxValue::Array(vec![ZerxValue::Null]),
+            ]),
+            ZerxValue::Array(vec![ZerxValue::F64(f64::NAN)]),
+            map_value(&[]),
+            map_ab,
+            map_ba,
+            nested_order_a,
+            nested_order_b,
+            map_value(&[("n", ZerxValue::Array(vec![ZerxValue::F64(f64::NAN)]))]),
+        ]
+    }
+
+    #[test]
+    fn semantic_equality_hash_and_identity_conformance_matrix() {
+        let corpus = equality_corpus();
+        let n = corpus.len();
+        let hashes: Vec<u64> = corpus.iter().map(conformance_hash).collect();
+        let mut matrix = vec![vec![false; n]; n];
+
+        for i in 0..n {
+            for j in 0..n {
+                let eq = corpus[i] == corpus[j];
+                matrix[i][j] = eq;
+                // Symmetry and agreement with the literal equality consumer.
+                assert_eq!(eq, corpus[j] == corpus[i], "symmetry {i}/{j}");
+                assert_eq!(eq, literal_eq(&corpus[i], &corpus[j]), "literal {i}/{j}");
+                if eq {
+                    assert_eq!(hashes[i], hashes[j], "equal implies equal hash {i}/{j}");
+                }
+                // Reflexivity holds except where a NaN is nested anywhere.
+                if i == j {
+                    assert_eq!(
+                        eq,
+                        !contains_nan(&corpus[i]),
+                        "reflexivity {i}: {:?}",
+                        corpus[i]
+                    );
+                }
+            }
+        }
+
+        // Transitivity where applicable.
+        for i in 0..n {
+            for j in 0..n {
+                if !matrix[i][j] {
+                    continue;
+                }
+                for (k, (&ik, &jk)) in matrix[i].iter().zip(matrix[j].iter()).enumerate() {
+                    if jk {
+                        assert!(ik, "transitivity {i}/{j}/{k}");
+                    }
+                }
+            }
+        }
+
+        // Native literals agree with semantic equality for every pair.
+        for i in 0..n {
+            let schema: Schema = literal(corpus[i].clone()).into();
+            for j in 0..n {
+                let ok = schema
+                    .parse_present(&corpus[j], &mut ParseContext::new())
+                    .is_ok();
+                assert_eq!(ok, matrix[i][j], "literal schema {i} vs {j}");
+            }
+        }
+
+        // Uniqueness agrees with semantic equality for every pair; NaN is never
+        // a duplicate because it is never equal.
+        let unique_schema: Schema = array(crate::any()).unique_items().into();
+        for i in 0..n {
+            for j in 0..n {
+                let items = ZerxValue::Array(vec![corpus[i].clone(), corpus[j].clone()]);
+                let ok = unique_schema
+                    .parse_present(&items, &mut ParseContext::new())
+                    .is_ok();
+                assert_eq!(ok, !matrix[i][j], "uniqueness {i}/{j}");
+            }
+        }
+
+        // Imported const/enum membership is limited to JSON-representable
+        // constants (no bytes, non-finite floats or out-of-range wide integers)
+        // and agrees with semantic equality for all inputs.
+        for i in 0..n {
+            let Some(json_value) = zerx_to_json(&corpus[i]) else {
+                continue;
+            };
+            let const_schema =
+                crate::from_json_schema(&serde_json::json!({"const": json_value.clone()})).unwrap();
+            let enum_schema =
+                crate::from_json_schema(&serde_json::json!({"enum": [json_value]})).unwrap();
+            for j in 0..n {
+                let expected = matrix[i][j];
+                let const_ok = const_schema
+                    .parse_present(&corpus[j], &mut ParseContext::new())
+                    .is_ok();
+                assert_eq!(const_ok, expected, "imported const {i}/{j}");
+                let enum_ok = enum_schema
+                    .parse_present(&corpus[j], &mut ParseContext::new())
+                    .is_ok();
+                assert_eq!(enum_ok, expected, "imported enum {i}/{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn identity_distinguishes_variants_bits_and_order_recursively() {
+        // Exact variant/class.
+        assert!(!ZerxValue::I64(1).is_identical(&ZerxValue::U64(1)));
+        assert!(!ZerxValue::I64(1).is_identical(&ZerxValue::I128(1)));
+        assert!(!ZerxValue::I64(1).is_identical(&ZerxValue::F64(1.0)));
+        assert!(!ZerxValue::Null.is_identical(&ZerxValue::Bool(false)));
+
+        // Float bits: signed zeros differ; same-bit NaNs are identical even
+        // though they are not semantically equal; distinct NaN bits differ.
+        assert!(!ZerxValue::F64(0.0).is_identical(&ZerxValue::F64(-0.0)));
+        let nan_a = ZerxValue::F64(f64::from_bits(0x7ff8_0000_0000_0001));
+        let nan_b = ZerxValue::F64(f64::from_bits(0x7ff8_0000_0000_0002));
+        assert!(nan_a.is_identical(&nan_a));
+        assert!(!nan_a.is_identical(&nan_b));
+        assert_ne!(nan_a, nan_a);
+
+        // Object insertion order is representation, not semantics.
+        let ab = map_value(&[("a", ZerxValue::I64(1)), ("b", ZerxValue::U64(2))]);
+        let ba = map_value(&[("b", ZerxValue::U64(2)), ("a", ZerxValue::I64(1))]);
+        assert_eq!(ab, ba);
+        assert!(!ab.is_identical(&ba));
+
+        // Recursive nested identity: variant width, ordered entries and
+        // same-bit NaN acceptance propagate through containers.
+        let nested = map_value(&[
+            (
+                "x",
+                ZerxValue::Array(vec![ZerxValue::I64(1), nan_a.clone()]),
+            ),
+            ("y", ab.clone()),
+        ]);
+        let same = map_value(&[
+            (
+                "x",
+                ZerxValue::Array(vec![ZerxValue::I64(1), nan_a.clone()]),
+            ),
+            ("y", ab.clone()),
+        ]);
+        let width = map_value(&[
+            (
+                "x",
+                ZerxValue::Array(vec![ZerxValue::U64(1), nan_a.clone()]),
+            ),
+            ("y", ab.clone()),
+        ]);
+        let nan_bits = map_value(&[
+            ("x", ZerxValue::Array(vec![ZerxValue::I64(1), nan_b])),
+            ("y", ab.clone()),
+        ]);
+        let reordered_inner = map_value(&[
+            ("x", ZerxValue::Array(vec![ZerxValue::I64(1), nan_a])),
+            ("y", ba.clone()),
+        ]);
+        assert!(nested.is_identical(&same));
+        assert!(!nested.is_identical(&width));
+        assert!(!nested.is_identical(&nan_bits));
+        assert!(!nested.is_identical(&reordered_inner));
+        // The nested NaNs also make these semantically unequal to themselves'
+        // integer-width and reordered variants.
+        assert_ne!(nested, width);
+        assert_ne!(nested, reordered_inner);
+
+        // Without a NaN, the same shapes are semantically equal across integer
+        // width and object order while identity still separates them.
+        let semantic_a = map_value(&[
+            (
+                "x",
+                ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::F64(1.5)]),
+            ),
+            ("y", ab.clone()),
+        ]);
+        let semantic_width = map_value(&[
+            (
+                "x",
+                ZerxValue::Array(vec![ZerxValue::U64(1), ZerxValue::F64(1.5)]),
+            ),
+            ("y", ab),
+        ]);
+        let semantic_reordered = map_value(&[
+            ("y", ba),
+            (
+                "x",
+                ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::F64(1.5)]),
+            ),
+        ]);
+        assert_eq!(semantic_a, semantic_width);
+        assert_eq!(semantic_a, semantic_reordered);
+        assert!(!semantic_a.is_identical(&semantic_width));
+        assert!(!semantic_a.is_identical(&semantic_reordered));
+
+        // Bytes and arrays/strings stay distinct representations.
+        assert!(!ZerxValue::Bytes(b"a".to_vec()).is_identical(&ZerxValue::String("a".into())));
+        assert!(!ZerxValue::Bytes(vec![1]).is_identical(&ZerxValue::Array(vec![ZerxValue::I64(1)])));
+    }
+
+    #[test]
+    fn forced_hash_collisions_still_decide_duplicates_by_equality() {
+        // Every item lands in bucket 0: duplicate decisions must come from
+        // semantic equality alone, keeping the earliest-later/earliest-earlier
+        // pair rule.
+        let items = vec![ZerxValue::I64(1), ZerxValue::F64(1.0), ZerxValue::U64(1)];
+        assert_eq!(first_duplicate_with(&items, |_| 0), Some((0, 2)));
+
+        let items = vec![
+            ZerxValue::I64(1),
+            ZerxValue::U64(1),
+            ZerxValue::I64(2),
+            ZerxValue::U128(2),
+        ];
+        assert_eq!(first_duplicate_with(&items, |_| 0), Some((0, 1)));
+
+        let items = vec![
+            ZerxValue::I64(1),
+            ZerxValue::F64(f64::NAN),
+            ZerxValue::F64(f64::NAN),
+            ZerxValue::I128(1),
+        ];
+        assert_eq!(first_duplicate_with(&items, |_| 0), Some((0, 3)));
+
+        let items = vec![ZerxValue::F64(f64::NAN), ZerxValue::F64(f64::NAN)];
+        assert_eq!(first_duplicate_with(&items, |_| 0), None);
+
+        let items = vec![
+            ZerxValue::F64(0.0),
+            ZerxValue::F64(1.0),
+            ZerxValue::F64(-0.0),
+        ];
+        assert_eq!(first_duplicate_with(&items, |_| 0), Some((0, 2)));
+
+        // Object key order is irrelevant to the duplicate decision.
+        let ab = map_value(&[("a", ZerxValue::I64(1)), ("b", ZerxValue::I64(2))]);
+        let ba = map_value(&[("b", ZerxValue::U64(2)), ("a", ZerxValue::U64(1))]);
+        assert_eq!(first_duplicate_with(&[ab, ba], |_| 0), Some((0, 1)));
     }
 
     // discriminated_union happy path
@@ -3476,7 +3794,10 @@ mod tests {
     #[test]
     fn buffer_accepts_bytes() {
         let ok = val(buffer(), &Blob(vec![1, 2, 3])).unwrap();
-        assert_eq!(ok, ZerxValue::Bytes(vec![1, 2, 3]));
+        assert!(
+            ok.is_identical(&ZerxValue::Bytes(vec![1, 2, 3])),
+            "expected identical representation"
+        );
     }
 
     // buffer rejects non-bytes (no coercion)
@@ -3568,29 +3889,42 @@ mod tests {
     // json accepts any serde-bridgeable value, identity parse
     #[test]
     fn json_accepts_anything() {
-        assert_eq!(
-            val(json(), &7i32).unwrap(),
-            ZerxValue::from_serialize(&7i32).unwrap()
+        assert!(
+            val(json(), &7i32)
+                .unwrap()
+                .is_identical(&ZerxValue::from_serialize(&7i32).unwrap()),
+            "expected identical representation"
         );
-        assert_eq!(
-            val(json(), "hi").unwrap(),
-            ZerxValue::from_serialize("hi").unwrap()
+        assert!(
+            val(json(), "hi")
+                .unwrap()
+                .is_identical(&ZerxValue::from_serialize("hi").unwrap()),
+            "expected identical representation"
         );
-        assert_eq!(
-            val(json(), &true).unwrap(),
-            ZerxValue::from_serialize(&true).unwrap()
+        assert!(
+            val(json(), &true)
+                .unwrap()
+                .is_identical(&ZerxValue::from_serialize(&true).unwrap()),
+            "expected identical representation"
         );
-        assert_eq!(
-            val(json(), &()).unwrap(),
-            ZerxValue::from_serialize(&()).unwrap()
+        assert!(
+            val(json(), &())
+                .unwrap()
+                .is_identical(&ZerxValue::from_serialize(&()).unwrap()),
+            "expected identical representation"
         );
-        assert_eq!(
-            val(json(), &vec![1i64, 2, 3]).unwrap(),
-            ZerxValue::from_serialize(&vec![1i64, 2, 3]).unwrap()
+        assert!(
+            val(json(), &vec![1i64, 2, 3])
+                .unwrap()
+                .is_identical(&ZerxValue::from_serialize(&vec![1i64, 2, 3]).unwrap()),
+            "expected identical representation"
         );
         // Bytes (via Blob) also accepted
         let b_ok = val(json(), &Blob(vec![9, 8])).unwrap();
-        assert_eq!(b_ok, ZerxValue::Bytes(vec![9, 8]));
+        assert!(
+            b_ok.is_identical(&ZerxValue::Bytes(vec![9, 8])),
+            "expected identical representation"
+        );
     }
 
     // jsonschema accepts objects only; the kind's own check is the export
@@ -3599,9 +3933,11 @@ mod tests {
     fn jsonschema_accepts_only_objects() {
         use serde_json::json;
         let schema_obj = json!({"type": "string"});
-        assert_eq!(
-            val(jsonschema(), &schema_obj).unwrap(),
-            ZerxValue::from_serialize(&schema_obj).unwrap()
+        assert!(
+            val(jsonschema(), &schema_obj)
+                .unwrap()
+                .is_identical(&ZerxValue::from_serialize(&schema_obj).unwrap()),
+            "expected identical representation"
         );
         assert!(val(jsonschema(), &json!({})).is_ok());
         for bad in [json!(5), json!("x"), json!([]), json!(true)] {
@@ -3614,9 +3950,11 @@ mod tests {
     #[test]
     fn one_of_matches_exactly_once() {
         let s = one_of([string().into(), number().into()]);
-        assert_eq!(
-            s.validate(&"x").unwrap(),
-            ZerxValue::String("x".to_string())
+        assert!(
+            s.validate(&"x")
+                .unwrap()
+                .is_identical(&ZerxValue::String("x".to_string())),
+            "expected identical representation"
         );
         assert!(s.validate(&9i64).is_ok());
 
@@ -3755,19 +4093,19 @@ mod tests {
 
     #[test]
     fn unique_items_numeric_equality_is_exact() {
-        assert_eq!(
-            uniq(vec![ZerxValue::I64(1), ZerxValue::F64(1.0)])
-                .unwrap_err()
-                .code,
-            ErrorCode::ARRAY_NOT_UNIQUE
-        );
+        // Integer and float classes are distinct even at equal magnitude.
+        assert!(uniq(vec![ZerxValue::I64(1), ZerxValue::F64(1.0)]).is_ok());
+        assert!(uniq(vec![ZerxValue::F64(0.0), ZerxValue::I64(0)]).is_ok());
+        // Equal integer widths are duplicates.
         assert!(uniq(vec![ZerxValue::U64(1), ZerxValue::I128(1)]).is_err());
+        assert!(uniq(vec![ZerxValue::I64(-1), ZerxValue::I128(-1)]).is_err());
         assert!(uniq(vec![ZerxValue::F64(0.0), ZerxValue::F64(-0.0)]).is_err());
         assert!(uniq(vec![ZerxValue::F64(f64::NAN), ZerxValue::F64(f64::NAN)]).is_ok());
 
         let n = 1u64 << 53;
         assert!(uniq(vec![ZerxValue::U64(n), ZerxValue::U64(n + 1)]).is_ok());
         assert!(uniq(vec![ZerxValue::U64(n + 1), ZerxValue::F64(n as f64)]).is_ok());
+        assert!(uniq(vec![ZerxValue::F64(n as f64), ZerxValue::F64(n as f64)]).is_err());
     }
 
     #[test]
@@ -3976,7 +4314,12 @@ mod tests {
     fn literal_deep_value_nullable_exports_null() {
         on_2mb_thread(|| {
             let s: Schema = literal(nested_value(100_000)).nullable().into();
-            assert_eq!(s.validate(&ZerxValue::Null).unwrap(), ZerxValue::Null);
+            assert!(
+                s.validate(&ZerxValue::Null)
+                    .unwrap()
+                    .is_identical(&ZerxValue::Null),
+                "expected identical representation"
+            );
             assert_eq!(s.to_json_schema(), serde_json::json!({"type": "null"}));
         });
     }

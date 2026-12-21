@@ -638,7 +638,10 @@ mod tests {
 
         // validate = from_serialize + identity parse_inner
         let result = s.validate(&7i32).unwrap();
-        assert_eq!(result, ZerxValue::from_serialize(&7i32).unwrap());
+        assert!(
+            result.is_identical(&ZerxValue::from_serialize(&7i32).unwrap()),
+            "expected identical representation"
+        );
     }
 
     // 2. Blanket Modify chains return the builder type
@@ -659,7 +662,14 @@ mod tests {
         assert!(s.modifiers.deprecated);
         assert!(s.modifiers.read_only);
         assert_eq!(s.modifiers.description.as_deref(), Some("d"));
-        assert_eq!(s.modifiers.meta.get("x"), Some(&ZerxValue::Bool(true)));
+        assert!(
+            s.modifiers
+                .meta
+                .get("x")
+                .unwrap()
+                .is_identical(&ZerxValue::Bool(true)),
+            "expected identical representation"
+        );
         assert_eq!(s.modifiers.title.as_deref(), Some("t"));
 
         // Same chain on LazySchema type-checks as LazySchema
@@ -685,9 +695,13 @@ mod tests {
         let mut ctx = ParseContext::new();
 
         let s_default: Schema = any().default(7i64).into();
-        assert_eq!(
-            s_default.parse_field(None, &mut ctx).unwrap(),
-            Some(ZerxValue::I64(7))
+        assert!(
+            s_default
+                .parse_field(None, &mut ctx)
+                .unwrap()
+                .unwrap()
+                .is_identical(&ZerxValue::I64(7)),
+            "expected identical representation"
         );
 
         let s_optional: Schema = any().optional().into();
@@ -704,16 +718,21 @@ mod tests {
         let mut ctx = ParseContext::new();
 
         let s: Schema = any().nullable().into();
-        assert_eq!(
-            s.parse_present(&ZerxValue::Null, &mut ctx).unwrap(),
-            ZerxValue::Null
+        assert!(
+            s.parse_present(&ZerxValue::Null, &mut ctx)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
 
         // Explicit null does NOT trigger default
         let s2: Schema = any().default(7i64).nullable().into();
-        assert_eq!(
-            s2.parse_field(Some(&ZerxValue::Null), &mut ctx).unwrap(),
-            Some(ZerxValue::Null)
+        assert!(
+            s2.parse_field(Some(&ZerxValue::Null), &mut ctx)
+                .unwrap()
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
     }
 
@@ -866,9 +885,12 @@ mod tests {
         let nullable: Schema = lazy(|| crate::object([("a", crate::string().into())]).into())
             .nullable()
             .into();
-        assert_eq!(
-            nullable.validate(&ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            nullable
+                .validate(&ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
         // A non-null value still goes through the inner schema.
         assert!(nullable.validate(&serde_json::json!({"a": 1})).is_err());
@@ -890,13 +912,19 @@ mod tests {
             .refine(|_| false, "never")
             .into();
 
-        assert_eq!(
-            nullable_string.validate(&ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            nullable_string
+                .validate(&ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
-        assert_eq!(
-            nullable_lazy.validate(&ZerxValue::Null).unwrap(),
-            ZerxValue::Null
+        assert!(
+            nullable_lazy
+                .validate(&ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
 
         assert_eq!(
@@ -918,14 +946,25 @@ mod tests {
             .into();
         let s: Schema = crate::object([("sig", field)]).into();
         let out = s.validate(&serde_json::json!({})).unwrap();
-        assert_eq!(out.as_object().unwrap().get("sig"), Some(&ZerxValue::Null));
+        assert!(
+            out.as_object()
+                .unwrap()
+                .get("sig")
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
+        );
 
         // A non-null default still parses through the inner schema.
         let mut ctx = ParseContext::new();
         let non_null: Schema = lazy(|| crate::string().into()).default("x").into();
-        assert_eq!(
-            non_null.parse_field(None, &mut ctx).unwrap(),
-            Some(ZerxValue::String("x".to_string()))
+        assert!(
+            non_null
+                .parse_field(None, &mut ctx)
+                .unwrap()
+                .unwrap()
+                .is_identical(&ZerxValue::String("x".to_string())),
+            "expected identical representation"
         );
     }
 
@@ -933,7 +972,12 @@ mod tests {
     #[test]
     fn lazy_over_nullable_inner_accepts_null() {
         let s: Schema = lazy(|| crate::string().nullable().into()).into();
-        assert_eq!(s.validate(&ZerxValue::Null).unwrap(), ZerxValue::Null);
+        assert!(
+            s.validate(&ZerxValue::Null)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1001,7 +1045,10 @@ mod tests {
         let s: Schema = any().into();
         let input = deep_json_arrays(MAX_PARSE_DEPTH);
         let out = s.validate(&input).unwrap();
-        assert_eq!(out, ZerxValue::from_serialize(&input).unwrap());
+        assert!(
+            out.is_identical(&ZerxValue::from_serialize(&input).unwrap()),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1054,7 +1101,12 @@ mod tests {
     fn builder_defective_nullable_accepts_null() {
         on_2mb_thread(|| {
             let s: Schema = any().default(deep_value(100_000)).nullable().into();
-            assert_eq!(s.validate(&ZerxValue::Null).unwrap(), ZerxValue::Null);
+            assert!(
+                s.validate(&ZerxValue::Null)
+                    .unwrap()
+                    .is_identical(&ZerxValue::Null),
+                "expected identical representation"
+            );
             assert_eq!(s.to_json_schema(), serde_json::json!({"type": "null"}));
         });
     }

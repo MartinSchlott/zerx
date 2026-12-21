@@ -67,6 +67,28 @@ None.
 - Pointer navigation MUST distinguish malformed syntax from missing keys, out-of-range indices and scalar descent using the existing delta error codes and paths.
 - Mutable pointer navigation MUST NOT modify the tree before returning a target or on failure.
 
+### Equality and ordered-map access
+
+- `PartialEq` for values and maps MUST use the same semantic comparison as literal, const, enum and uniqueness validation.
+- Integer variants MUST compare by exact mathematical value across widths and signs; integers MUST NOT equal floats.
+- Floating equality MUST equate signed zeros and MUST leave NaN unequal to every value; values and maps MUST NOT implement `Eq`.
+- Bytes MUST compare by content and remain distinct from strings and arrays.
+- Arrays MUST compare by position; objects MUST compare by key/value independently of insertion order.
+- Representation identity MUST compare exact variants, floating bits and object insertion order recursively, including same-bit NaNs.
+- Equality and representation identity MUST use bounded call-stack space on caller-built deep trees.
+- Value and map hashing MUST normalize equal integers and floating zeros and combine object entries independently of order.
+- Hashing MUST remain depth-bounded; collision decisions MUST use full semantic equality.
+- Map lookup MUST use one standard hash-map probe followed by one indexed entry access, without scanning entries.
+- For fixed-length keys, map lookup and per-entry incremental construction/overwrite MUST have expected constant work; this MUST NOT be presented as a worst-case bound.
+- Each live map key MUST have exactly one ordered entry and one matching index position.
+- Successful insertion MUST add exactly one entry and index position; duplicate rejection MUST change neither.
+- Ordered removal MUST repair every shifted index position; linear removal work MAY be retained.
+- Mutable lookup MUST expose values without permitting key/index invalidation.
+- Value accessors, navigation, map iteration and typed deserialization MUST borrow backing storage without copying values or materializing entry lists.
+- Map iteration MUST yield borrowed string slices paired with borrowed values in insertion order; key-only and value-only iteration MUST preserve the same borrowing and order.
+- The map comparison evidence MUST retain the selected standard-library index's duplicated key storage and IndexMap's lower memory and faster ordered removal; the production index is boxed to keep recursive inline storage small.
+- The retained Darwin comparison MUST label the original timing target missed: total lookup growth was 23.9398× for the selected index and 26.2781× for IndexMap; selected build growth was 10.8306×. Cache effects remain a plausible hypothesis, not a proven cause. Full measurements are in `benches/map_bench/REPORT.md`.
+
 ### Typed deserialization
 
 - Typed numeric requests MUST accept only numeric variants exactly representable in the requested sign, width and format; rounding, truncation and saturation MUST be refused.

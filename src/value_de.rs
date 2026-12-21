@@ -25,7 +25,7 @@ use std::cell::Cell;
 use std::fmt;
 
 use crate::schema::MAX_PARSE_DEPTH;
-use crate::value::ZerxValue;
+use crate::value::{Map, ZerxValue};
 use crate::{ErrorCode, ZerxError};
 
 // Transparent wrappers (`Option`, newtype structs) add no value level, only a
@@ -665,7 +665,7 @@ impl<'de> Deserializer<'de> for ValueRef<'de> {
             }
             ZerxValue::Object(map) => {
                 let ctx = self.ctx.enter_container()?;
-                visit_object(map.entries(), ctx, visitor)
+                visit_object(map, ctx, visitor)
             }
         }
     }
@@ -937,7 +937,7 @@ impl<'de> Deserializer<'de> for ValueRef<'de> {
         match self.value {
             ZerxValue::Object(map) => {
                 let ctx = self.ctx.enter_container()?;
-                visit_object(map.entries(), ctx, visitor)
+                visit_object(map, ctx, visitor)
             }
             other => Err(invalid_type(other, "a map")),
         }
@@ -955,7 +955,7 @@ impl<'de> Deserializer<'de> for ValueRef<'de> {
         match self.value {
             ZerxValue::Object(map) => {
                 let ctx = self.ctx.enter_container()?;
-                visit_object(map.entries(), ctx, visitor)
+                visit_object(map, ctx, visitor)
             }
             other => Err(invalid_type_expected(
                 other,
@@ -985,17 +985,18 @@ impl<'de> Deserializer<'de> for ValueRef<'de> {
             // the key is the variant name and the value its payload. The
             // object is the variant's single container level.
             ZerxValue::Object(map) => {
-                let entries = map.entries();
-                if entries.len() != 1 {
+                if map.len() != 1 {
                     return Err(de::Error::invalid_length(
-                        entries.len(),
+                        map.len(),
                         &expected_text("an enum variant object with exactly one entry"),
                     ));
                 }
-                let (variant, payload) = &entries[0];
+                let (variant, payload) = map
+                    .get_entry(0)
+                    .expect("one-entry object must have positional access");
                 let ctx = self.ctx.enter_container()?;
                 visitor.visit_enum(EnumAccessImpl {
-                    variant: variant.as_str(),
+                    variant,
                     payload: EnumPayload::Value(payload),
                     ctx,
                 })
@@ -1093,38 +1094,38 @@ impl<'de> SeqAccess<'de> for SeqAccessImpl<'de, '_> {
 
 /// Deserializes an object's entries, then rejects entries left unconsumed when
 /// the visitor returned success early.
-fn visit_object<'de, V>(
-    entries: &'de [(std::string::String, ZerxValue)],
-    ctx: Context,
-    visitor: V,
-) -> Result<V::Value, ZerxError>
+fn visit_object<'de, V>(map: &'de Map, ctx: Context, visitor: V) -> Result<V::Value, ZerxError>
 where
     V: Visitor<'de>,
 {
     let state = MapState::default();
     let result = visitor.visit_map(MapAccessImpl {
-        entries,
+        map,
         state: &state,
         ctx,
     })?;
     if let Some(index) = state.pending.get() {
-        let key = &entries[index].0;
+        let (key, _) = map
+            .get_entry(index)
+            .expect("pending map key must name a live entry");
         return Err(prepend_segment(
             deserialization_error(format!(
                 "map key {key:?} was yielded without consuming its value"
             )),
-            key.clone(),
+            key.to_owned(),
         ));
     }
     let next = state.next.get();
-    if next < entries.len() {
-        let key = &entries[next].0;
+    if next < map.len() {
+        let (key, _) = map
+            .get_entry(next)
+            .expect("unconsumed map key must name a live entry");
         return Err(prepend_segment(
             deserialization_error(format!(
                 "map has {} unconsumed entry/entries",
-                entries.len() - next
+                map.len() - next
             )),
-            key.clone(),
+            key.to_owned(),
         ));
     }
     Ok(result)
@@ -1137,7 +1138,7 @@ struct MapState {
 }
 
 struct MapAccessImpl<'de, 'a> {
-    entries: &'de [(std::string::String, ZerxValue)],
+    map: &'de Map,
     state: &'a MapState,
     ctx: Context,
 }
@@ -1155,12 +1156,11 @@ impl<'de> MapAccess<'de> for MapAccessImpl<'de, '_> {
             ));
         }
         let index = self.state.next.get();
-        let Some(entry) = self.entries.get(index) else {
+        let Some((key, _)) = self.map.get_entry(index) else {
             return Ok(None);
         };
         self.state.next.set(index + 1);
         self.state.pending.set(Some(index));
-        let key = entry.0.as_str();
         match seed.deserialize(KeyDeserializer {
             key,
             frame: self.ctx.frame,
@@ -1179,17 +1179,20 @@ impl<'de> MapAccess<'de> for MapAccessImpl<'de, '_> {
             .pending
             .take()
             .ok_or_else(|| deserialization_error("map value requested before its key"))?;
-        let (key, value) = &self.entries[index];
+        let (key, value) = self
+            .map
+            .get_entry(index)
+            .expect("pending map value must name a live entry");
         let child = ValueRef {
             value,
             ctx: self.ctx,
         };
         seed.deserialize(child)
-            .map_err(|error| prepend_segment(error, key.clone()))
+            .map_err(|error| prepend_segment(error, key.to_owned()))
     }
 
     fn size_hint(&self) -> Option<usize> {
-        let remaining = self.entries.len() - self.state.next.get();
+        let remaining = self.map.len() - self.state.next.get();
         Some(remaining + usize::from(self.state.pending.get().is_some()))
     }
 }
@@ -1340,7 +1343,7 @@ impl<'de> VariantAccess<'de> for VariantAccessImpl<'de> {
                         variant.to_owned(),
                     ));
                 };
-                visit_object(map.entries(), self.ctx, visitor)
+                visit_object(map, self.ctx, visitor)
                     .map_err(|error| prepend_segment(error, variant.to_owned()))
             }
         }
@@ -2522,6 +2525,39 @@ mod tests {
         let map_value = object(&[("key", ZerxValue::I64(1))]);
         let map: BTreeMap<&str, i64> = Deserialize::deserialize(&map_value).unwrap();
         assert_eq!(map.get("key"), Some(&1));
+    }
+
+    #[test]
+    fn borrowed_map_entries_point_into_original_storage() {
+        let value = object(&[
+            ("name", ZerxValue::String("borrowed name".into())),
+            ("data", ZerxValue::Bytes(vec![9, 8, 7])),
+        ]);
+        let value_object = value.as_object().unwrap();
+        let fields: BorrowedFields = Deserialize::deserialize(&value).unwrap();
+        assert_eq!(fields.name, "borrowed name");
+        assert_eq!(fields.data, &[9, 8, 7]);
+        let original_name = value_object.get("name").unwrap().as_str().unwrap();
+        let original_data = value_object.get("data").unwrap().as_bytes().unwrap();
+        assert!(std::ptr::eq(fields.name.as_ptr(), original_name.as_ptr()));
+        assert!(std::ptr::eq(fields.data.as_ptr(), original_data.as_ptr()));
+
+        let map_value = object(&[("key", ZerxValue::I64(3))]);
+        let map_object = map_value.as_object().unwrap();
+        let borrowed_map: BTreeMap<&str, i64> = Deserialize::deserialize(&map_value).unwrap();
+        let borrowed_key = borrowed_map.get_key_value("key").unwrap().0;
+        let stored_key = map_object
+            .keys()
+            .find(|candidate| *candidate == "key")
+            .unwrap();
+        assert!(std::ptr::eq(borrowed_key.as_ptr(), stored_key.as_ptr()));
+        assert_eq!(borrowed_map.get("key"), Some(&3));
+
+        let incomplete = object(&[("name", ZerxValue::String("only-name".into()))]);
+        let snapshot = incomplete.clone();
+        let error = BorrowedFields::deserialize(&incomplete).unwrap_err();
+        assert_eq!(error.code, ErrorCode::DESERIALIZATION_FAILED);
+        assert!(incomplete.is_identical(&snapshot));
     }
 
     // --- deserialize_any dispatch ----------------------------------------

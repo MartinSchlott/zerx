@@ -3,7 +3,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::schema::{ParseContext, SchemaKind, MAX_PARSE_DEPTH};
-use crate::types::{float_discriminant_key, DiscriminantKey, DiscriminatorState, ObjectMode};
+use crate::types::{DiscriminantKey, DiscriminatorState, ObjectMode};
 use crate::{ErrorCode, Map, Schema, ZerxError, ZerxValue};
 
 // ---------------------------------------------------------------------------
@@ -506,9 +506,10 @@ fn lua_discriminant_map(lua: &LuaValue) -> (Option<DiscriminantKey>, ZerxValue) 
             ),
             Err(_) => (None, ZerxValue::Null),
         },
-        // An integral float keys as its integer; Table, Nil, non-integral floats
-        // and non-UTF-8 Bytes are non-keyable. Null is the infallible sentinel.
-        LuaValue::Float(f) => (float_discriminant_key(*f), ZerxValue::Null),
+        // Floats, Table, Nil and non-UTF-8 Bytes are non-keyable: discriminator
+        // inputs are integers, booleans and UTF-8 strings only, mirroring the
+        // schema-side key space where float literals are never keyable.
+        LuaValue::Float(_) => (None, ZerxValue::Null),
         _ => (None, ZerxValue::Null),
     }
 }
@@ -747,7 +748,10 @@ mod tests {
     fn string_accepts_utf8_bytes() {
         let schema: Schema = string().into();
         let result = schema.validate_lua(&bytes(b"hello")).unwrap();
-        assert_eq!(result, ZerxValue::String("hello".to_string()));
+        assert!(
+            result.is_identical(&ZerxValue::String("hello".to_string())),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -764,7 +768,10 @@ mod tests {
         let schema: Schema = buffer().into();
         let raw = vec![0xFF, 0xFE, 0x00];
         let result = schema.validate_lua(&bytes(&raw)).unwrap();
-        assert_eq!(result, ZerxValue::Bytes(raw));
+        assert!(
+            result.is_identical(&ZerxValue::Bytes(raw)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -772,7 +779,10 @@ mod tests {
         let schema: Schema = buffer().into();
         let raw = b"hello".to_vec();
         let result = schema.validate_lua(&bytes(&raw)).unwrap();
-        assert_eq!(result, ZerxValue::Bytes(raw));
+        assert!(
+            result.is_identical(&ZerxValue::Bytes(raw)),
+            "expected identical representation"
+        );
     }
 
     // --- table → array ---
@@ -782,17 +792,27 @@ mod tests {
         let schema: Schema = array(number()).into();
         let t = table(vec![LuaValue::Integer(1), LuaValue::Integer(2)], vec![]);
         let result = schema.validate_lua(&t).unwrap();
-        assert_eq!(
-            result,
-            ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)])
+        assert!(
+            result.is_identical(&ZerxValue::Array(vec![
+                ZerxValue::I64(1),
+                ZerxValue::I64(2)
+            ])),
+            "expected identical representation"
         );
     }
 
     #[test]
-    fn unique_items_rejects_integer_and_float_duplicates() {
+    fn unique_items_separates_integer_and_float_classes() {
         let schema: Schema = array(number()).unique_items().into();
-        let t = table(vec![LuaValue::Integer(1), LuaValue::Float(1.0)], vec![]);
-        let err = schema.validate_lua(&t).unwrap_err();
+        let distinct = table(vec![LuaValue::Integer(1), LuaValue::Float(1.0)], vec![]);
+        let out = schema.validate_lua(&distinct).unwrap();
+        assert!(out.is_identical(&ZerxValue::Array(vec![
+            ZerxValue::I64(1),
+            ZerxValue::F64(1.0),
+        ])));
+
+        let duplicate = table(vec![LuaValue::Float(1.0), LuaValue::Float(1.0)], vec![]);
+        let err = schema.validate_lua(&duplicate).unwrap_err();
         assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
     }
 
@@ -821,7 +841,10 @@ mod tests {
         let result = schema.validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(42));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -886,7 +909,10 @@ mod tests {
         let mut expected = crate::Map::new();
         expected.insert("a".to_string(), ZerxValue::I64(1));
         expected.insert("b".to_string(), ZerxValue::I64(2));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -913,7 +939,10 @@ mod tests {
         let schema: Schema = object([("x", number().optional().into())]).into();
         let t = table(vec![], vec![]);
         let result = schema.validate_lua(&t).unwrap();
-        assert_eq!(result, ZerxValue::Object(crate::Map::new()));
+        assert!(
+            result.is_identical(&ZerxValue::Object(crate::Map::new())),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -923,7 +952,10 @@ mod tests {
         let result = schema.validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(99));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     // --- precedence: unknown key beats nested value error ---
@@ -1020,14 +1052,20 @@ mod tests {
     fn integer_to_number() {
         let schema: Schema = number().into();
         let result = schema.validate_lua(&LuaValue::Integer(7)).unwrap();
-        assert_eq!(result, ZerxValue::I64(7));
+        assert!(
+            result.is_identical(&ZerxValue::I64(7)),
+            "expected identical representation"
+        );
     }
 
     #[test]
     fn integer_to_number_int() {
         let schema: Schema = number().int().into();
         let result = schema.validate_lua(&LuaValue::Integer(7)).unwrap();
-        assert_eq!(result, ZerxValue::I64(7));
+        assert!(
+            result.is_identical(&ZerxValue::I64(7)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1041,14 +1079,20 @@ mod tests {
     fn boolean_value() {
         let schema: Schema = boolean().into();
         let result = schema.validate_lua(&LuaValue::Boolean(true)).unwrap();
-        assert_eq!(result, ZerxValue::Bool(true));
+        assert!(
+            result.is_identical(&ZerxValue::Bool(true)),
+            "expected identical representation"
+        );
     }
 
     #[test]
     fn nil_under_nullable_string() {
         let schema: Schema = string().nullable().into();
         let result = schema.validate_lua(&LuaValue::Nil).unwrap();
-        assert_eq!(result, ZerxValue::Null);
+        assert!(
+            result.is_identical(&ZerxValue::Null),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1063,9 +1107,12 @@ mod tests {
         let schema: Schema = lazy(|| object([("a", string().into())]).into())
             .nullable()
             .into();
-        assert_eq!(
-            schema.validate_lua(&LuaValue::Nil).unwrap(),
-            ZerxValue::Null
+        assert!(
+            schema
+                .validate_lua(&LuaValue::Nil)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
         );
 
         let plain: Schema = lazy(|| object([("a", string().into())]).into()).into();
@@ -1095,7 +1142,10 @@ mod tests {
         let mut expected = crate::Map::new();
         expected.insert("name".to_string(), ZerxValue::String("alice".to_string()));
         expected.insert("data".to_string(), ZerxValue::Bytes(raw));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     // --- union ---
@@ -1104,7 +1154,10 @@ mod tests {
     fn union_utf8_bytes_resolves_string_first() {
         let schema: Schema = union([string().into(), buffer().into()]).into();
         let result = schema.validate_lua(&bytes(b"hello")).unwrap();
-        assert_eq!(result, ZerxValue::String("hello".to_string()));
+        assert!(
+            result.is_identical(&ZerxValue::String("hello".to_string())),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1112,7 +1165,10 @@ mod tests {
         let schema: Schema = union([string().into(), buffer().into()]).into();
         let raw = vec![0xFF, 0xFE];
         let result = schema.validate_lua(&bytes(&raw)).unwrap();
-        assert_eq!(result, ZerxValue::Bytes(raw));
+        assert!(
+            result.is_identical(&ZerxValue::Bytes(raw)),
+            "expected identical representation"
+        );
     }
 
     // --- oneOf ---
@@ -1120,9 +1176,11 @@ mod tests {
     #[test]
     fn one_of_counts_matches_exactly() {
         let s = crate::types::one_of([string().into(), number().into()]);
-        assert_eq!(
-            s.validate_lua(&bytes(b"hi")).unwrap(),
-            ZerxValue::String("hi".to_string())
+        assert!(
+            s.validate_lua(&bytes(b"hi"))
+                .unwrap()
+                .is_identical(&ZerxValue::String("hi".to_string())),
+            "expected identical representation"
         );
         assert_eq!(
             s.validate_lua(&LuaValue::Boolean(true)).unwrap_err().code,
@@ -1212,14 +1270,18 @@ mod tests {
         // The directed transform still selects the variant: bytes stay raw
         // under `buffer`, and decode under `string`.
         let s: Schema = union([buffer().into(), string().into()]).into();
-        assert_eq!(
-            s.validate_lua(&bytes(b"ab")).unwrap(),
-            ZerxValue::Bytes(b"ab".to_vec())
+        assert!(
+            s.validate_lua(&bytes(b"ab"))
+                .unwrap()
+                .is_identical(&ZerxValue::Bytes(b"ab".to_vec())),
+            "expected identical representation"
         );
         let s: Schema = union([number().into(), string().into()]).into();
-        assert_eq!(
-            s.validate_lua(&bytes(b"ab")).unwrap(),
-            ZerxValue::String("ab".to_string())
+        assert!(
+            s.validate_lua(&bytes(b"ab"))
+                .unwrap()
+                .is_identical(&ZerxValue::String("ab".to_string())),
+            "expected identical representation"
         );
     }
 
@@ -1261,7 +1323,10 @@ mod tests {
         let mut expected = crate::Map::new();
         expected.insert("kind".to_string(), ZerxValue::String("foo".to_string()));
         expected.insert("val".to_string(), ZerxValue::I64(42));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1285,7 +1350,10 @@ mod tests {
         let mut expected = crate::Map::new();
         expected.insert("active".to_string(), ZerxValue::Bool(true));
         expected.insert("val".to_string(), ZerxValue::I64(99));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1309,11 +1377,14 @@ mod tests {
         let mut expected = crate::Map::new();
         expected.insert("code".to_string(), ZerxValue::I64(2));
         expected.insert("msg".to_string(), ZerxValue::String("ok".to_string()));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
-    fn discriminated_union_integral_float_discriminator() {
+    fn discriminated_union_float_discriminator_is_invalid() {
         let schema: Schema = discriminated_union(
             "code",
             [
@@ -1323,20 +1394,8 @@ mod tests {
         )
         .into();
 
-        let t = table(
-            vec![],
-            vec![
-                (LuaValue::Bytes(b"code".to_vec()), LuaValue::Float(1.0)),
-                hash_entry("msg", bytes(b"ok")),
-            ],
-        );
-        let result = schema.validate_lua(&t).unwrap();
-        let mut expected = crate::Map::new();
-        expected.insert("code".to_string(), ZerxValue::F64(1.0));
-        expected.insert("msg".to_string(), ZerxValue::String("ok".to_string()));
-        assert_eq!(result, ZerxValue::Object(expected));
-
-        for f in [3.0, 1.5] {
+        // Every Lua float is non-keyable: no integral float reaches a branch.
+        for f in [1.0, 2.0, 3.0, 1.5] {
             let t = table(
                 vec![],
                 vec![
@@ -1347,6 +1406,19 @@ mod tests {
             let err = schema.validate_lua(&t).unwrap_err();
             assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT, "float {f}");
         }
+
+        let t = table(
+            vec![],
+            vec![
+                (LuaValue::Bytes(b"code".to_vec()), LuaValue::Integer(1)),
+                hash_entry("msg", bytes(b"ok")),
+            ],
+        );
+        let result = schema.validate_lua(&t).unwrap();
+        let mut expected = crate::Map::new();
+        expected.insert("code", ZerxValue::I64(1));
+        expected.insert("msg", ZerxValue::String("ok".to_string()));
+        assert!(result.is_identical(&ZerxValue::Object(expected)));
     }
 
     #[test]
@@ -1364,12 +1436,7 @@ mod tests {
             ],
         );
         let result = schema.validate_lua(&t).unwrap();
-        let keys: Vec<&str> = result
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect();
+        let keys: Vec<&str> = result.as_object().unwrap().iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["b", "a"]);
     }
 
@@ -1445,7 +1512,10 @@ mod tests {
         let result = schema.validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(5));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1483,7 +1553,10 @@ mod tests {
         inner_expected.insert("n".to_string(), ZerxValue::I64(1));
         let mut expected = crate::Map::new();
         expected.insert("inner".to_string(), ZerxValue::Object(inner_expected));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1521,7 +1594,10 @@ mod tests {
         let schema: Schema = json().into();
         let t = table(vec![], vec![]);
         let result = schema.validate_lua(&t).unwrap();
-        assert_eq!(result, ZerxValue::Array(vec![]));
+        assert!(
+            result.is_identical(&ZerxValue::Array(vec![])),
+            "expected identical representation"
+        );
     }
 
     // --- Zex port: string/buffer disambiguation (R1 stricter expectations) ---
@@ -1537,7 +1613,10 @@ mod tests {
         let schema: Schema = buffer().into();
         let raw = b"\x00\x01\x02".to_vec();
         let result = schema.validate_lua(&bytes(&raw)).unwrap();
-        assert_eq!(result, ZerxValue::Bytes(raw));
+        assert!(
+            result.is_identical(&ZerxValue::Bytes(raw)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1562,7 +1641,10 @@ mod tests {
         let mut expected = crate::Map::new();
         expected.insert("t".to_string(), ZerxValue::String("err".to_string()));
         expected.insert("v".to_string(), ZerxValue::String("bad".to_string()));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1590,13 +1672,13 @@ mod tests {
             vec![],
         );
         let result = schema.validate_lua(&t).unwrap();
-        assert_eq!(
-            result,
-            ZerxValue::Array(vec![
+        assert!(
+            result.is_identical(&ZerxValue::Array(vec![
                 ZerxValue::I64(10),
                 ZerxValue::I64(20),
                 ZerxValue::I64(30)
-            ])
+            ])),
+            "expected identical representation"
         );
     }
 
@@ -1616,7 +1698,10 @@ mod tests {
         let result = schema.validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(5));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -1634,7 +1719,10 @@ mod tests {
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(5));
         expected.insert("extra".to_string(), ZerxValue::I64(99));
-        assert_eq!(result, ZerxValue::Object(expected));
+        assert!(
+            result.is_identical(&ZerxValue::Object(expected)),
+            "expected identical representation"
+        );
     }
 
     #[test]

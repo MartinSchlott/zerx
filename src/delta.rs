@@ -485,7 +485,10 @@ mod tests {
     fn parse_delta_object_field_ok() {
         let schema: Schema = object([("age", number().into())]).into();
         let result = schema.parse_delta("/age", &30i32);
-        assert_eq!(result.unwrap(), ZerxValue::I64(30));
+        assert!(
+            result.unwrap().is_identical(&ZerxValue::I64(30)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -507,14 +510,20 @@ mod tests {
     fn parse_delta_nested_object() {
         let schema: Schema = object([("a", object([("b", number().into())]).into())]).into();
         let result = schema.parse_delta("/a/b", &42i32);
-        assert_eq!(result.unwrap(), ZerxValue::I64(42));
+        assert!(
+            result.unwrap().is_identical(&ZerxValue::I64(42)),
+            "expected identical representation"
+        );
     }
 
     #[test]
     fn parse_delta_array_item() {
         let schema: Schema = array(number()).into();
         let result = schema.parse_delta("/0", &99i32);
-        assert_eq!(result.unwrap(), ZerxValue::I64(99));
+        assert!(
+            result.unwrap().is_identical(&ZerxValue::I64(99)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -528,7 +537,10 @@ mod tests {
     fn parse_delta_tuple_ok() {
         let schema: Schema = tuple([string().into(), number().into()]).into();
         let result = schema.parse_delta("/1", &7i32);
-        assert_eq!(result.unwrap(), ZerxValue::I64(7));
+        assert!(
+            result.unwrap().is_identical(&ZerxValue::I64(7)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -542,7 +554,10 @@ mod tests {
     fn parse_delta_record_value() {
         let schema: Schema = record(number()).into();
         let result = schema.parse_delta("/anything", &3i32);
-        assert_eq!(result.unwrap(), ZerxValue::I64(3));
+        assert!(
+            result.unwrap().is_identical(&ZerxValue::I64(3)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -555,9 +570,12 @@ mod tests {
     #[test]
     fn parse_delta_empty_pointer_root_ok() {
         let schema: Schema = string().into();
-        assert_eq!(
-            schema.parse_delta("", &"hello").unwrap(),
-            ZerxValue::String("hello".to_string())
+        assert!(
+            schema
+                .parse_delta("", &"hello")
+                .unwrap()
+                .is_identical(&ZerxValue::String("hello".to_string())),
+            "expected identical representation"
         );
     }
 
@@ -625,7 +643,12 @@ mod tests {
         })
         .into();
         let result = schema.parse_delta("/child/leaf", &"hello");
-        assert_eq!(result.unwrap(), ZerxValue::String("hello".to_string()));
+        assert!(
+            result
+                .unwrap()
+                .is_identical(&ZerxValue::String("hello".to_string())),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -678,7 +701,12 @@ mod tests {
         // Validation keeps any value at an unknown key of a passthrough
         // object; the delta agrees. Strict and strip objects keep rejecting.
         let pass: Schema = object([("a", string().into())]).passthrough().into();
-        assert_eq!(pass.parse_delta("/b", &1i32).unwrap(), ZerxValue::I64(1));
+        assert!(
+            pass.parse_delta("/b", &1i32)
+                .unwrap()
+                .is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
         assert!(pass.parse_delta("/a", &1i32).is_err());
         // An unknown key's value is `any()`: nothing below it is navigable.
         assert_eq!(
@@ -720,13 +748,18 @@ mod tests {
         ]);
         let result = schema.replace(&instance, "/age", &31i32).unwrap();
         let obj = result.as_object().unwrap();
-        assert_eq!(obj.get("age"), Some(&ZerxValue::I64(31)));
-        assert_eq!(
-            obj.get("name"),
-            Some(&ZerxValue::String("Alice".to_string()))
+        assert!(
+            obj.get("age").unwrap().is_identical(&ZerxValue::I64(31)),
+            "expected identical representation"
+        );
+        assert!(
+            obj.get("name")
+                .unwrap()
+                .is_identical(&ZerxValue::String("Alice".to_string())),
+            "expected identical representation"
         );
         // order preserved: name first, then age
-        let keys: Vec<&str> = obj.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = obj.iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["name", "age"]);
     }
 
@@ -748,9 +781,15 @@ mod tests {
             .replace(&instance, "/profile/city", &"Berlin")
             .unwrap();
         let city = result.get("profile").and_then(|v| v.get("city")).unwrap();
-        assert_eq!(city, &ZerxValue::String("Berlin".to_string()));
+        assert!(
+            city.is_identical(&ZerxValue::String("Berlin".to_string())),
+            "expected identical representation"
+        );
         let zip = result.get("profile").and_then(|v| v.get("zip")).unwrap();
-        assert_eq!(zip, &ZerxValue::String("75000".to_string()));
+        assert!(
+            zip.is_identical(&ZerxValue::String("75000".to_string())),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -763,9 +802,18 @@ mod tests {
         ]);
         let result = schema.replace(&instance, "/1", &99i32).unwrap();
         let arr = result.as_array().unwrap();
-        assert_eq!(arr[0], ZerxValue::I64(1));
-        assert_eq!(arr[1], ZerxValue::I64(99));
-        assert_eq!(arr[2], ZerxValue::I64(3));
+        assert!(
+            arr[0].is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
+        assert!(
+            arr[1].is_identical(&ZerxValue::I64(99)),
+            "expected identical representation"
+        );
+        assert!(
+            arr[2].is_identical(&ZerxValue::I64(3)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -786,8 +834,14 @@ mod tests {
         ]);
         let result = schema.replace(&instance, "/0", &"world").unwrap();
         let arr = result.as_array().unwrap();
-        assert_eq!(arr[0], ZerxValue::String("world".to_string()));
-        assert_eq!(arr[1], ZerxValue::I64(10));
+        assert!(
+            arr[0].is_identical(&ZerxValue::String("world".to_string())),
+            "expected identical representation"
+        );
+        assert!(
+            arr[1].is_identical(&ZerxValue::I64(10)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -795,8 +849,14 @@ mod tests {
         let schema: Schema = record(number()).into();
         let instance = make_obj(&[("a", ZerxValue::I64(1)), ("b", ZerxValue::I64(2))]);
         let result = schema.replace(&instance, "/a", &99i32).unwrap();
-        assert_eq!(result.get("a"), Some(&ZerxValue::I64(99)));
-        assert_eq!(result.get("b"), Some(&ZerxValue::I64(2)));
+        assert!(
+            result.get("a").unwrap().is_identical(&ZerxValue::I64(99)),
+            "expected identical representation"
+        );
+        assert!(
+            result.get("b").unwrap().is_identical(&ZerxValue::I64(2)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -806,8 +866,14 @@ mod tests {
         let _result = schema.replace(&instance, "/x", &2i32).unwrap();
         // Original instance is unchanged — reuse it for a second replace
         let result2 = schema.replace(&instance, "/x", &3i32).unwrap();
-        assert_eq!(result2.get("x"), Some(&ZerxValue::I64(3)));
-        assert_eq!(instance.get("x"), Some(&ZerxValue::I64(1)));
+        assert!(
+            result2.get("x").unwrap().is_identical(&ZerxValue::I64(3)),
+            "expected identical representation"
+        );
+        assert!(
+            instance.get("x").unwrap().is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -859,7 +925,10 @@ mod tests {
         let schema: Schema = number().into();
         let instance = ZerxValue::I64(1);
         let result = schema.replace(&instance, "", &42i32).unwrap();
-        assert_eq!(result, ZerxValue::I64(42));
+        assert!(
+            result.is_identical(&ZerxValue::I64(42)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -894,7 +963,10 @@ mod tests {
 
         // Compliant: priority stays < 9
         let ok = schema.replace(&instance, "/priority", &7i32).unwrap();
-        assert_eq!(ok.get("priority"), Some(&ZerxValue::I64(7)));
+        assert!(
+            ok.get("priority").unwrap().is_identical(&ZerxValue::I64(7)),
+            "expected identical representation"
+        );
 
         // Violating: priority → 10, role == "user" → refine fails
         let err = schema.replace(&instance, "/priority", &10i32).unwrap_err();
@@ -919,12 +991,21 @@ mod tests {
 
         let instance = make_obj(&[("name", ZerxValue::String("Alice".to_string()))]);
         let result = schema.replace(&instance, "/name", &"Bob").unwrap();
-        assert_eq!(
-            result.get("name"),
-            Some(&ZerxValue::String("Bob".to_string()))
+        assert!(
+            result
+                .get("name")
+                .unwrap()
+                .is_identical(&ZerxValue::String("Bob".to_string())),
+            "expected identical representation"
         );
         // Default for count is applied by full root revalidation
-        assert_eq!(result.get("count"), Some(&ZerxValue::I64(0)));
+        assert!(
+            result
+                .get("count")
+                .unwrap()
+                .is_identical(&ZerxValue::I64(0)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -960,9 +1041,12 @@ mod tests {
         let ok = schema
             .replace(&instance, "/profile", &good_profile)
             .unwrap();
-        assert_eq!(
-            ok.get("profile").and_then(|p| p.get("city")),
-            Some(&ZerxValue::String("Berlin".to_string()))
+        assert!(
+            ok.get("profile")
+                .and_then(|p| p.get("city"))
+                .unwrap()
+                .is_identical(&ZerxValue::String("Berlin".to_string())),
+            "expected identical representation"
         );
 
         // Replacing a scalar leaf with a value of the wrong type → TYPE_MISMATCH at the leaf path

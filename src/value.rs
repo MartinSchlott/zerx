@@ -7,6 +7,8 @@ use serde::ser::{
     SerializeTupleStruct, SerializeTupleVariant,
 };
 use serde::{Serialize, Serializer};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::{cell::Cell, rc::Rc};
 
 use crate::schema::MAX_PARSE_DEPTH;
@@ -51,20 +53,44 @@ impl serde::ser::Error for ZerxError {
 /// Ordered key-value map used for `ZerxValue::Object`. Preserves insertion
 /// order; duplicate keys are overwritten in place (last-write-wins, order of
 /// first occurrence kept).
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Map(Vec<(String, ZerxValue)>);
+///
+/// `index` is a secondary lookup index: every live entry has exactly one
+/// matching key/position pair, and every index position names the entry at that
+/// Vec position. The index duplicates key storage so lookup is one hash probe
+/// plus one Vec access instead of a scan; ordered removals repair every shifted
+/// position. Keys in `entries` are unique. The index is boxed so `Map` stays
+/// small inside recursive value/schema types whose existing stack budget is
+/// measured in debug builds.
+// Boxing the index trades one pointer dereference for a much smaller `Map`
+// inline footprint, keeping recursive schema import within its 2 MiB debug
+// stack budget; the hot lookup operation is still one HashMap probe and one
+// Vec access.
+#[allow(clippy::box_collection)]
+#[derive(Clone, Default)]
+pub struct Map {
+    entries: Vec<(String, ZerxValue)>,
+    index: Box<HashMap<String, usize>>,
+}
+
+impl std::fmt::Debug for Map {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Map").field(&self.entries).finish()
+    }
+}
 
 impl Map {
     pub fn new() -> Self {
-        Map(Vec::new())
+        Map::default()
     }
 
     pub fn insert(&mut self, key: impl Into<String>, value: ZerxValue) {
         let key = key.into();
-        if let Some(entry) = self.0.iter_mut().find(|(k, _)| k == &key) {
-            entry.1 = value;
+        if let Some(&idx) = self.index.get(key.as_str()) {
+            self.entries[idx].1 = value;
         } else {
-            self.0.push((key, value));
+            let idx = self.entries.len();
+            self.index.insert(key.clone(), idx);
+            self.entries.push((key, value));
         }
     }
 
@@ -77,7 +103,7 @@ impl Map {
         value: ZerxValue,
     ) -> Result<(), (ZerxError, ZerxValue)> {
         let key = key.into();
-        if self.0.iter().any(|(k, _)| k == &key) {
+        if self.index.contains_key(key.as_str()) {
             return Err((
                 ZerxError::new(
                     ErrorCode::DUPLICATE_KEY,
@@ -87,46 +113,75 @@ impl Map {
                 value,
             ));
         }
-        self.0.push((key, value));
+        let idx = self.entries.len();
+        self.index.insert(key.clone(), idx);
+        self.entries.push((key, value));
         Ok(())
     }
 
     /// Remove the matching entry, keeping the relative order of the rest.
     /// An absent key is a lookup miss, not an error.
     pub fn remove(&mut self, key: &str) -> Option<ZerxValue> {
-        let idx = self.0.iter().position(|(k, _)| k == key)?;
-        Some(self.0.remove(idx).1)
+        let idx = self.index.remove(key)?;
+        let (_, value) = self.entries.remove(idx);
+        for (offset, (shifted_key, _)) in self.entries[idx..].iter().enumerate() {
+            let position = self
+                .index
+                .get_mut(shifted_key.as_str())
+                .expect("live entry must have an index position");
+            *position = idx + offset;
+        }
+        Some(value)
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut ZerxValue> {
-        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+        let idx = *self.index.get(key)?;
+        Some(&mut self.entries[idx].1)
     }
 
     pub fn get(&self, key: &str) -> Option<&ZerxValue> {
-        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        let idx = *self.index.get(key)?;
+        Some(&self.entries[idx].1)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &(String, ZerxValue)> {
-        self.0.iter()
+    /// Borrowed key/value pairs in insertion order; the pair's references point
+    /// into the map's stored entries, never into temporary copies.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ZerxValue)> {
+        self.entries
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
     }
 
-    /// Borrowed entry slice for the private borrowed deserializer's `MapAccess`,
-    /// which needs positional access without copying entries.
-    pub(crate) fn entries(&self) -> &[(std::string::String, ZerxValue)] {
-        &self.0
+    /// Borrowed keys in insertion order, pointing into stored entries.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(key, _)| key.as_str())
+    }
+
+    /// Borrowed values in insertion order, pointing into stored entries.
+    pub fn values(&self) -> impl Iterator<Item = &ZerxValue> {
+        self.entries.iter().map(|(_, value)| value)
+    }
+
+    /// Private positional borrowed access for the deserializer's `MapAccess`.
+    /// It avoids copying entries or relying on a contiguous public entry slice.
+    pub(crate) fn get_entry(&self, index: usize) -> Option<(&str, &ZerxValue)> {
+        self.entries
+            .get(index)
+            .map(|(key, value)| (key.as_str(), value))
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 
     /// Owned entries, for callers that must tear a value down iteratively.
     pub(crate) fn into_entries(self) -> Vec<(std::string::String, ZerxValue)> {
-        self.0
+        let Map { entries, .. } = self;
+        entries
     }
 }
 
@@ -144,7 +199,7 @@ impl FromIterator<(String, ZerxValue)> for Map {
 // ZerxValue
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ZerxValue {
     Null,
     Bool(bool),
@@ -158,6 +213,273 @@ pub enum ZerxValue {
     Bytes(Vec<u8>),
     Array(Vec<ZerxValue>),
     Object(Map),
+}
+
+// ---------------------------------------------------------------------------
+// Semantic equality, representation identity and hashing
+// ---------------------------------------------------------------------------
+
+// Integer variants compare in one mathematical class; floats form another.
+// `(negative, magnitude)` represents every integer variant losslessly, including
+// `i128::MIN` and `u128::MAX` (both fit a sign plus a u128 magnitude).
+fn integer_parts(value: &ZerxValue) -> Option<(bool, u128)> {
+    match value {
+        ZerxValue::I64(n) => Some((*n < 0, u128::from(n.unsigned_abs()))),
+        ZerxValue::I128(n) => Some((*n < 0, n.unsigned_abs())),
+        ZerxValue::U64(n) => Some((false, u128::from(*n))),
+        ZerxValue::U128(n) => Some((false, *n)),
+        _ => None,
+    }
+}
+
+fn eq_pairs(mut stack: Vec<(&ZerxValue, &ZerxValue)>) -> bool {
+    while let Some((a, b)) = stack.pop() {
+        match (a, b) {
+            (ZerxValue::Null, ZerxValue::Null) => {}
+            (ZerxValue::Bool(x), ZerxValue::Bool(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (
+                ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_),
+                ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_),
+            ) => {
+                if integer_parts(a) != integer_parts(b) {
+                    return false;
+                }
+            }
+            // Ordinary floating equality: signed zeros are equal and NaN is
+            // never equal, which is why `ZerxValue` cannot implement `Eq`.
+            (ZerxValue::F64(x), ZerxValue::F64(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::String(x), ZerxValue::String(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::Bytes(x), ZerxValue::Bytes(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::Array(x), ZerxValue::Array(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                for (xe, ye) in x.iter().zip(y.iter()) {
+                    stack.push((xe, ye));
+                }
+            }
+            (ZerxValue::Object(x), ZerxValue::Object(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                for (key, xv) in x.iter() {
+                    match y.get(key) {
+                        Some(yv) => stack.push((xv, yv)),
+                        None => return false,
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Semantic value equality: kind-strict for null/bool/string/bytes, one
+/// exact mathematical class for all integer widths, a separate float class,
+/// positional arrays and order-independent objects. Iterative, so externally
+/// constructed deep trees cannot overflow the stack before depth checks run.
+pub(crate) fn value_eq(a: &ZerxValue, b: &ZerxValue) -> bool {
+    eq_pairs(vec![(a, b)])
+}
+
+impl PartialEq for Map {
+    fn eq(&self, other: &Map) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let mut stack: Vec<(&ZerxValue, &ZerxValue)> = Vec::with_capacity(self.len());
+        for (key, value) in self.iter() {
+            match other.get(key) {
+                Some(other_value) => stack.push((value, other_value)),
+                None => return false,
+            }
+        }
+        eq_pairs(stack)
+    }
+}
+
+impl PartialEq for ZerxValue {
+    fn eq(&self, other: &ZerxValue) -> bool {
+        value_eq(self, other)
+    }
+}
+
+fn identity_pairs(mut stack: Vec<(&ZerxValue, &ZerxValue)>) -> bool {
+    while let Some((a, b)) = stack.pop() {
+        match (a, b) {
+            (ZerxValue::Null, ZerxValue::Null) => {}
+            (ZerxValue::Bool(x), ZerxValue::Bool(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::I64(x), ZerxValue::I64(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::U64(x), ZerxValue::U64(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::I128(x), ZerxValue::I128(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::U128(x), ZerxValue::U128(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::F64(x), ZerxValue::F64(y)) => {
+                if x.to_bits() != y.to_bits() {
+                    return false;
+                }
+            }
+            (ZerxValue::String(x), ZerxValue::String(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::Bytes(x), ZerxValue::Bytes(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ZerxValue::Array(x), ZerxValue::Array(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                for (xe, ye) in x.iter().zip(y.iter()) {
+                    stack.push((xe, ye));
+                }
+            }
+            (ZerxValue::Object(x), ZerxValue::Object(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                for ((xk, xv), (yk, yv)) in x.iter().zip(y.iter()) {
+                    if xk != yk {
+                        return false;
+                    }
+                    stack.push((xv, yv));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+impl ZerxValue {
+    /// Representation identity: exact variant, exact float bits, and ordered
+    /// object entries. Unlike `PartialEq`, same-bit NaNs are identical and
+    /// `+0.0` differs from `-0.0`. Iterative, so deep caller trees stay safe.
+    pub fn is_identical(&self, other: &ZerxValue) -> bool {
+        identity_pairs(vec![(self, other)])
+    }
+}
+
+// Hashing descends at most `VALUE_HASH_DEPTH` container levels; beyond that a
+// container contributes only its tag and length. Equal values therefore always
+// hash equally, while full semantic equality resolves any bounded-depth
+// collision. The bound keeps hashing safe on arbitrarily deep caller trees.
+const VALUE_HASH_DEPTH: usize = 32;
+
+fn hash_map_bounded<H: Hasher>(map: &Map, depth: usize, h: &mut H) {
+    7u8.hash(h);
+    map.len().hash(h);
+    if depth < VALUE_HASH_DEPTH {
+        let mut combined = 0u64;
+        for (key, value) in map.iter() {
+            let mut entry = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut entry);
+            hash_value_bounded(value, depth + 1, &mut entry);
+            combined = combined.wrapping_add(entry.finish());
+        }
+        combined.hash(h);
+    }
+}
+
+/// Bounded-depth value hashing consistent with `value_eq`: equal integers of
+/// every width normalize to one sign/magnitude pair, floating zeros normalize
+/// to one bit pattern, integer and float classes use distinct tags, arrays keep
+/// order, and object entry hashes combine commutatively. Never recurses without
+/// a bound; collisions are always resolved by semantic equality.
+pub(crate) fn hash_value_bounded<H: Hasher>(value: &ZerxValue, depth: usize, h: &mut H) {
+    match value {
+        ZerxValue::Null => 0u8.hash(h),
+        ZerxValue::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_) => {
+            2u8.hash(h);
+            let (negative, magnitude) = integer_parts(value).expect("integer variant");
+            negative.hash(h);
+            magnitude.hash(h);
+        }
+        ZerxValue::F64(f) => {
+            3u8.hash(h);
+            // `-0.0 == 0.0`, so both zeros must hash as one value. NaN hashes its
+            // own bits; it never equals another value, so consistency is moot.
+            let bits = if *f == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                f.to_bits()
+            };
+            bits.hash(h);
+        }
+        ZerxValue::String(s) => {
+            4u8.hash(h);
+            s.hash(h);
+        }
+        ZerxValue::Bytes(b) => {
+            5u8.hash(h);
+            b.hash(h);
+        }
+        ZerxValue::Array(a) => {
+            6u8.hash(h);
+            a.len().hash(h);
+            if depth < VALUE_HASH_DEPTH {
+                for item in a {
+                    hash_value_bounded(item, depth + 1, h);
+                }
+            }
+        }
+        ZerxValue::Object(map) => hash_map_bounded(map, depth, h),
+    }
+}
+
+impl Hash for Map {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_map_bounded(self, 0, state);
+    }
+}
+
+impl Hash for ZerxValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_value_bounded(self, 0, state);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1512,32 +1834,59 @@ mod tests {
     // 1. Scalars in
     #[test]
     fn scalars_in() {
-        assert_eq!(
-            ZerxValue::from_serialize(&true).unwrap(),
-            ZerxValue::Bool(true)
+        assert!(
+            ZerxValue::from_serialize(&true)
+                .unwrap()
+                .is_identical(&ZerxValue::Bool(true)),
+            "expected identical representation"
         );
-        assert_eq!(ZerxValue::from_serialize(&7i32).unwrap(), ZerxValue::I64(7));
-        assert_eq!(ZerxValue::from_serialize(&7u8).unwrap(), ZerxValue::U64(7));
-        assert_eq!(
-            ZerxValue::from_serialize(&2.5f64).unwrap(),
-            ZerxValue::F64(2.5)
+        assert!(
+            ZerxValue::from_serialize(&7i32)
+                .unwrap()
+                .is_identical(&ZerxValue::I64(7)),
+            "expected identical representation"
         );
-        assert_eq!(
-            ZerxValue::from_serialize(&'x').unwrap(),
-            ZerxValue::String("x".into())
+        assert!(
+            ZerxValue::from_serialize(&7u8)
+                .unwrap()
+                .is_identical(&ZerxValue::U64(7)),
+            "expected identical representation"
         );
-        assert_eq!(
-            ZerxValue::from_serialize("hi").unwrap(),
-            ZerxValue::String("hi".into())
+        assert!(
+            ZerxValue::from_serialize(&2.5f64)
+                .unwrap()
+                .is_identical(&ZerxValue::F64(2.5)),
+            "expected identical representation"
         );
-        assert_eq!(ZerxValue::from_serialize(&()).unwrap(), ZerxValue::Null);
-        assert_eq!(
-            ZerxValue::from_serialize(&None::<i32>).unwrap(),
-            ZerxValue::Null
+        assert!(
+            ZerxValue::from_serialize(&'x')
+                .unwrap()
+                .is_identical(&ZerxValue::String("x".into())),
+            "expected identical representation"
         );
-        assert_eq!(
-            ZerxValue::from_serialize(&Some(5i64)).unwrap(),
-            ZerxValue::I64(5)
+        assert!(
+            ZerxValue::from_serialize("hi")
+                .unwrap()
+                .is_identical(&ZerxValue::String("hi".into())),
+            "expected identical representation"
+        );
+        assert!(
+            ZerxValue::from_serialize(&())
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
+        );
+        assert!(
+            ZerxValue::from_serialize(&None::<i32>)
+                .unwrap()
+                .is_identical(&ZerxValue::Null),
+            "expected identical representation"
+        );
+        assert!(
+            ZerxValue::from_serialize(&Some(5i64))
+                .unwrap()
+                .is_identical(&ZerxValue::I64(5)),
+            "expected identical representation"
         );
     }
 
@@ -1546,22 +1895,30 @@ mod tests {
     fn ints_128bit() {
         let i = i128::MAX;
         let u = u128::MAX;
-        assert_eq!(
-            ZerxValue::from_serialize(&i).unwrap(),
-            ZerxValue::I128(i128::MAX)
+        assert!(
+            ZerxValue::from_serialize(&i)
+                .unwrap()
+                .is_identical(&ZerxValue::I128(i128::MAX)),
+            "expected identical representation"
         );
-        assert_eq!(
-            ZerxValue::from_serialize(&u).unwrap(),
-            ZerxValue::U128(u128::MAX)
+        assert!(
+            ZerxValue::from_serialize(&u)
+                .unwrap()
+                .is_identical(&ZerxValue::U128(u128::MAX)),
+            "expected identical representation"
         );
         // Self-roundtrip via serialize out → in
-        assert_eq!(
-            ZerxValue::from_serialize(&ZerxValue::I128(i128::MAX)).unwrap(),
-            ZerxValue::I128(i128::MAX)
+        assert!(
+            ZerxValue::from_serialize(&ZerxValue::I128(i128::MAX))
+                .unwrap()
+                .is_identical(&ZerxValue::I128(i128::MAX)),
+            "expected identical representation"
         );
-        assert_eq!(
-            ZerxValue::from_serialize(&ZerxValue::U128(u128::MAX)).unwrap(),
-            ZerxValue::U128(u128::MAX)
+        assert!(
+            ZerxValue::from_serialize(&ZerxValue::U128(u128::MAX))
+                .unwrap()
+                .is_identical(&ZerxValue::U128(u128::MAX)),
+            "expected identical representation"
         );
     }
 
@@ -1569,20 +1926,23 @@ mod tests {
     #[test]
     fn bytes_fidelity_buffer() {
         let v = ZerxValue::from_serialize(&Blob(vec![1, 2, 3])).unwrap();
-        assert_eq!(v, ZerxValue::Bytes(vec![1, 2, 3]));
+        assert!(
+            v.is_identical(&ZerxValue::Bytes(vec![1, 2, 3])),
+            "expected identical representation"
+        );
     }
 
     // 3. Bytes footgun — array side
     #[test]
     fn bytes_footgun_array() {
         let v = ZerxValue::from_serialize(&vec![1u8, 2, 3]).unwrap();
-        assert_eq!(
-            v,
-            ZerxValue::Array(vec![
+        assert!(
+            v.is_identical(&ZerxValue::Array(vec![
                 ZerxValue::U64(1),
                 ZerxValue::U64(2),
                 ZerxValue::U64(3)
-            ])
+            ])),
+            "expected identical representation"
         );
     }
 
@@ -1590,12 +1950,7 @@ mod tests {
     #[test]
     fn object_order_preserved() {
         let v = ZerxValue::from_serialize(&S { a: 1, b: 2, c: 3 }).unwrap();
-        let keys: Vec<&str> = v
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect();
+        let keys: Vec<&str> = v.as_object().unwrap().iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["a", "b", "c"]);
     }
 
@@ -1603,12 +1958,20 @@ mod tests {
     #[test]
     fn externally_tagged_enum() {
         let unit = ZerxValue::from_serialize(&E::Unit).unwrap();
-        assert_eq!(unit, ZerxValue::String("Unit".into()));
+        assert!(
+            unit.is_identical(&ZerxValue::String("Unit".into())),
+            "expected identical representation"
+        );
 
         let newtype = ZerxValue::from_serialize(&E::Newtype(42)).unwrap();
         let obj = newtype.as_object().unwrap();
         assert_eq!(obj.len(), 1);
-        assert_eq!(obj.get("Newtype"), Some(&ZerxValue::I64(42)));
+        assert!(
+            obj.get("Newtype")
+                .unwrap()
+                .is_identical(&ZerxValue::I64(42)),
+            "expected identical representation"
+        );
     }
 
     // 6. Serialize out → serde_json
@@ -1647,7 +2010,10 @@ mod tests {
     fn bytes_self_roundtrip() {
         let original = ZerxValue::Bytes(vec![9, 8, 7]);
         let roundtripped = ZerxValue::from_serialize(&original).unwrap();
-        assert_eq!(roundtripped, ZerxValue::Bytes(vec![9, 8, 7]));
+        assert!(
+            roundtripped.is_identical(&ZerxValue::Bytes(vec![9, 8, 7])),
+            "expected identical representation"
+        );
     }
 
     // 8. Accessors
@@ -1684,12 +2050,18 @@ mod tests {
         assert!(obj.as_object().is_some());
         assert_eq!(ZerxValue::Null.as_object(), None);
 
-        assert_eq!(obj.get("k"), Some(&ZerxValue::Bool(true)));
+        assert!(
+            obj.get("k").unwrap().is_identical(&ZerxValue::Bool(true)),
+            "expected identical representation"
+        );
         assert_eq!(obj.get("x"), None);
         assert_eq!(ZerxValue::Null.get("k"), None);
 
         let arr2 = ZerxValue::Array(vec![ZerxValue::I64(10), ZerxValue::I64(20)]);
-        assert_eq!(arr2.get_index(0), Some(&ZerxValue::I64(10)));
+        assert!(
+            arr2.get_index(0).unwrap().is_identical(&ZerxValue::I64(10)),
+            "expected identical representation"
+        );
         assert_eq!(arr2.get_index(5), None);
         assert_eq!(ZerxValue::Null.get_index(0), None);
     }
@@ -1702,11 +2074,30 @@ mod tests {
         m.insert("y", ZerxValue::I64(2));
         m.insert("x", ZerxValue::I64(99)); // overwrite in place
         assert_eq!(m.len(), 2);
-        assert_eq!(m.get("x"), Some(&ZerxValue::I64(99)));
+        assert!(
+            m.get("x").unwrap().is_identical(&ZerxValue::I64(99)),
+            "expected identical representation"
+        );
         // Order of first occurrence preserved: x then y
-        let keys: Vec<&str> = m.iter().map(|(k, _)| k.as_str()).collect();
+        let keys: Vec<&str> = m.iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["x", "y"]);
         assert_eq!(m.get("absent"), None);
+
+        // FromIterator keeps first position and the last reached value.
+        let collected: Map = vec![
+            (String::from("dup"), ZerxValue::I64(1)),
+            (String::from("second"), ZerxValue::I64(2)),
+            (String::from("dup"), ZerxValue::I64(3)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(collected.len(), 2);
+        assert!(collected
+            .get("dup")
+            .unwrap()
+            .is_identical(&ZerxValue::I64(3)));
+        assert_eq!(keys_of(&collected), vec!["dup", "second"]);
+        assert_index_invariants(&collected);
     }
 
     // 10. Serialisation error → ZerxError
@@ -1920,7 +2311,10 @@ mod tests {
     #[test]
     fn map_key_few_newtypes_convert() {
         let v = ZerxValue::from_serialize(&KeyedMap(DeepKey(5))).unwrap();
-        assert_eq!(v.get("k"), Some(&ZerxValue::I64(1)));
+        assert!(
+            v.get("k").unwrap().is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
     }
 
     // Struct variants count as one level although they emit two containers.
@@ -2176,9 +2570,14 @@ mod tests {
         // A map with the reserved key is always an object.
         let map: std::collections::BTreeMap<&str, &str> =
             [(RESERVED_NUMBER_KEY, "123")].into_iter().collect();
-        assert_eq!(
-            ZerxValue::from_serialize(&map).unwrap(),
-            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("123".into()))])
+        assert!(
+            ZerxValue::from_serialize(&map)
+                .unwrap()
+                .is_identical(&object_of(&[(
+                    RESERVED_NUMBER_KEY,
+                    ZerxValue::String("123".into())
+                )])),
+            "expected identical representation"
         );
 
         // Wrong struct name.
@@ -2187,9 +2586,14 @@ mod tests {
             declared: 1,
             fields: vec![(RESERVED_NUMBER_KEY, FieldValue::Str("123"))],
         };
-        assert_eq!(
-            ZerxValue::from_serialize(&wrong_name).unwrap(),
-            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("123".into()))])
+        assert!(
+            ZerxValue::from_serialize(&wrong_name)
+                .unwrap()
+                .is_identical(&object_of(&[(
+                    RESERVED_NUMBER_KEY,
+                    ZerxValue::String("123".into())
+                )])),
+            "expected identical representation"
         );
 
         // Wrong field key.
@@ -2198,9 +2602,11 @@ mod tests {
             declared: 1,
             fields: vec![("other", FieldValue::Str("123"))],
         };
-        assert_eq!(
-            ZerxValue::from_serialize(&wrong_key).unwrap(),
-            object_of(&[("other", ZerxValue::String("123".into()))])
+        assert!(
+            ZerxValue::from_serialize(&wrong_key)
+                .unwrap()
+                .is_identical(&object_of(&[("other", ZerxValue::String("123".into()))])),
+            "expected identical representation"
         );
 
         // Declared count two, one emitted field: ordinary object, not numeric.
@@ -2209,9 +2615,14 @@ mod tests {
             declared: 2,
             fields: vec![(RESERVED_NUMBER_KEY, FieldValue::Str("123"))],
         };
-        assert_eq!(
-            ZerxValue::from_serialize(&declared_two).unwrap(),
-            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("123".into()))])
+        assert!(
+            ZerxValue::from_serialize(&declared_two)
+                .unwrap()
+                .is_identical(&object_of(&[(
+                    RESERVED_NUMBER_KEY,
+                    ZerxValue::String("123".into())
+                )])),
+            "expected identical representation"
         );
 
         // Declared one, no emitted field.
@@ -2220,7 +2631,12 @@ mod tests {
             declared: 1,
             fields: Vec::new(),
         };
-        assert_eq!(ZerxValue::from_serialize(&missing).unwrap(), object_of(&[]));
+        assert!(
+            ZerxValue::from_serialize(&missing)
+                .unwrap()
+                .is_identical(&object_of(&[])),
+            "expected identical representation"
+        );
 
         // Declared two, two emitted fields.
         let two_fields = RawStruct {
@@ -2231,12 +2647,14 @@ mod tests {
                 ("x", FieldValue::Int(2)),
             ],
         };
-        assert_eq!(
-            ZerxValue::from_serialize(&two_fields).unwrap(),
-            object_of(&[
-                (RESERVED_NUMBER_KEY, ZerxValue::String("123".into())),
-                ("x", ZerxValue::I64(2)),
-            ])
+        assert!(
+            ZerxValue::from_serialize(&two_fields)
+                .unwrap()
+                .is_identical(&object_of(&[
+                    (RESERVED_NUMBER_KEY, ZerxValue::String("123".into())),
+                    ("x", ZerxValue::I64(2)),
+                ])),
+            "expected identical representation"
         );
 
         // Declared one, duplicate reserved fields: ordinary last-write-wins map.
@@ -2249,9 +2667,12 @@ mod tests {
             ],
         };
         let actual = ZerxValue::from_serialize(&duplicate).unwrap();
-        assert_eq!(
-            actual,
-            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("456".into()))])
+        assert!(
+            actual.is_identical(&object_of(&[(
+                RESERVED_NUMBER_KEY,
+                ZerxValue::String("456".into())
+            )])),
+            "expected identical representation"
         );
 
         // An extra field makes a candidate ordinary even after an early
@@ -2264,12 +2685,14 @@ mod tests {
                 ("x", FieldValue::Str("y")),
             ],
         };
-        assert_eq!(
-            ZerxValue::from_serialize(&early_non_str).unwrap(),
-            object_of(&[
-                (RESERVED_NUMBER_KEY, ZerxValue::I64(123)),
-                ("x", ZerxValue::String("y".into())),
-            ])
+        assert!(
+            ZerxValue::from_serialize(&early_non_str)
+                .unwrap()
+                .is_identical(&object_of(&[
+                    (RESERVED_NUMBER_KEY, ZerxValue::I64(123)),
+                    ("x", ZerxValue::String("y".into())),
+                ])),
+            "expected identical representation"
         );
 
         let early_nonnumeric = RawStruct {
@@ -2280,15 +2703,17 @@ mod tests {
                 ("x", FieldValue::Str("y")),
             ],
         };
-        assert_eq!(
-            ZerxValue::from_serialize(&early_nonnumeric).unwrap(),
-            object_of(&[
-                (
-                    RESERVED_NUMBER_KEY,
-                    ZerxValue::String("not-a-number".into())
-                ),
-                ("x", ZerxValue::String("y".into())),
-            ])
+        assert!(
+            ZerxValue::from_serialize(&early_nonnumeric)
+                .unwrap()
+                .is_identical(&object_of(&[
+                    (
+                        RESERVED_NUMBER_KEY,
+                        ZerxValue::String("not-a-number".into())
+                    ),
+                    ("x", ZerxValue::String("y".into())),
+                ])),
+            "expected identical representation"
         );
 
         // Original field errors survive the fallback unchanged.
@@ -2498,9 +2923,14 @@ mod tests {
                 (RESERVED_NUMBER_KEY, FieldValue::Str("1")),
             ],
         };
-        assert_eq!(
-            ZerxValue::from_serialize(&ok).unwrap(),
-            object_of(&[(RESERVED_NUMBER_KEY, ZerxValue::String("1".into()))])
+        assert!(
+            ZerxValue::from_serialize(&ok)
+                .unwrap()
+                .is_identical(&object_of(&[(
+                    RESERVED_NUMBER_KEY,
+                    ZerxValue::String("1".into())
+                )])),
+            "expected identical representation"
         );
     }
 
@@ -2536,12 +2966,18 @@ mod tests {
     #[test]
     fn reserved_protocol_wrapper_frame_budget_matches_ordinary_struct() {
         let ok = ZerxValue::from_serialize(&ProtoWrap(MAX_SERIALIZER_FRAMES - 1)).unwrap();
-        assert_eq!(ok, ZerxValue::U64(1));
+        assert!(
+            ok.is_identical(&ZerxValue::U64(1)),
+            "expected identical representation"
+        );
         let error = ZerxValue::from_serialize(&ProtoWrap(MAX_SERIALIZER_FRAMES)).unwrap_err();
         assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
 
         let ok = ZerxValue::from_serialize(&NearMissWrap(MAX_SERIALIZER_FRAMES - 1)).unwrap();
-        assert_eq!(ok, object_of(&[("k", ZerxValue::String("1".into()))]));
+        assert!(
+            ok.is_identical(&object_of(&[("k", ZerxValue::String("1".into()))])),
+            "expected identical representation"
+        );
         let error = ZerxValue::from_serialize(&NearMissWrap(MAX_SERIALIZER_FRAMES)).unwrap_err();
         assert_eq!(error.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
     }
@@ -2551,7 +2987,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     fn keys_of(map: &Map) -> Vec<&str> {
-        map.iter().map(|(k, _)| k.as_str()).collect()
+        map.iter().map(|(k, _)| k).collect()
     }
 
     #[test]
@@ -2566,9 +3002,15 @@ mod tests {
         assert_eq!(err.code, ErrorCode::DUPLICATE_KEY);
         assert_eq!(err.code.as_str(), "duplicate_key");
         assert_eq!(err.path, vec!["a".to_string()]);
-        assert_eq!(recovered, ZerxValue::I64(99));
+        assert!(
+            recovered.is_identical(&ZerxValue::I64(99)),
+            "expected identical representation"
+        );
         assert_eq!(m.len(), 2);
-        assert_eq!(m.get("a"), Some(&ZerxValue::I64(1)));
+        assert!(
+            m.get("a").unwrap().is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
         assert_eq!(keys_of(&m), vec!["a", "b"]);
 
         // A later absent key still lands at the end.
@@ -2583,7 +3025,10 @@ mod tests {
         m.insert("b", ZerxValue::I64(2));
         m.insert("c", ZerxValue::I64(3));
 
-        assert_eq!(m.remove("b"), Some(ZerxValue::I64(2)));
+        assert!(
+            m.remove("b").unwrap().is_identical(&ZerxValue::I64(2)),
+            "expected identical representation"
+        );
         assert_eq!(keys_of(&m), vec!["a", "c"]);
 
         let before = m.clone();
@@ -2591,7 +3036,10 @@ mod tests {
         assert_eq!(m, before);
 
         // Reinsertion of a deleted key appends at the end.
-        assert_eq!(m.remove("a"), Some(ZerxValue::I64(1)));
+        assert!(
+            m.remove("a").unwrap().is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
         m.insert("a", ZerxValue::I64(10));
         assert_eq!(keys_of(&m), vec!["c", "a"]);
 
@@ -2607,12 +3055,345 @@ mod tests {
         m.insert("b", ZerxValue::I64(2));
 
         *m.get_mut("b").unwrap() = ZerxValue::String("two".into());
-        assert_eq!(m.get("b"), Some(&ZerxValue::String("two".into())));
+        assert!(
+            m.get("b")
+                .unwrap()
+                .is_identical(&ZerxValue::String("two".into())),
+            "expected identical representation"
+        );
         assert_eq!(keys_of(&m), vec!["a", "b"]);
 
         assert!(m.get_mut("absent").is_none());
         let mut empty = Map::new();
         assert!(empty.get_mut("a").is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // Indexed map invariants, mixed edits and borrowed access
+    // ------------------------------------------------------------------
+
+    fn assert_index_invariants(map: &Map) {
+        assert_eq!(map.entries.len(), map.index.len());
+        assert_eq!(map.len(), map.entries.len());
+        assert_eq!(map.is_empty(), map.entries.is_empty());
+        assert_eq!(map.iter().count(), map.entries.len());
+        assert_eq!(map.keys().count(), map.entries.len());
+        assert_eq!(map.values().count(), map.entries.len());
+        for (position, (key, value)) in map.entries.iter().enumerate() {
+            assert_eq!(map.index.get(key.as_str()), Some(&position));
+            let looked_up = map.get(key.as_str()).expect("live key must be found");
+            assert!(std::ptr::eq(looked_up, value));
+        }
+        for (key, &position) in map.index.iter() {
+            let (entry_key, _) = map
+                .entries
+                .get(position)
+                .expect("index position must name a live entry");
+            assert_eq!(entry_key, key);
+        }
+    }
+
+    fn assert_map_matches_reference(map: &Map, reference: &[(String, ZerxValue)]) {
+        assert_index_invariants(map);
+        assert_eq!(map.len(), reference.len());
+        let mut iter = map.iter();
+        let mut keys = map.keys();
+        let mut values = map.values();
+        for (ref_key, ref_value) in reference {
+            let (key, value) = iter.next().expect("reference has no extra entry");
+            assert_eq!(key, ref_key.as_str());
+            assert!(value.is_identical(ref_value));
+            assert_eq!(keys.next(), Some(ref_key.as_str()));
+            let next_value = values.next().expect("reference has no extra value");
+            assert!(next_value.is_identical(ref_value));
+            let looked_up = map.get(ref_key.as_str()).expect("live key must be found");
+            assert!(std::ptr::eq(looked_up, value));
+        }
+        assert!(iter.next().is_none());
+        assert!(keys.next().is_none());
+        assert!(values.next().is_none());
+        for probe in ["__absent_a__", "__absent_b__", ""] {
+            if !reference.iter().any(|(key, _)| key == probe) {
+                assert!(map.get(probe).is_none());
+            }
+        }
+    }
+
+    fn mixed_edit_value(step: usize, random: u64) -> ZerxValue {
+        match step % 4 {
+            0 => ZerxValue::I64((random % 2001) as i64 - 1000),
+            1 => ZerxValue::U64(random % 10_000),
+            2 => ZerxValue::String(format!("value-{step}-{}", random % 97)),
+            _ => ZerxValue::F64((random % 1024) as f64 / 16.0),
+        }
+    }
+
+    #[test]
+    fn map_mixed_edits_match_reference_and_index_invariants() {
+        let mut map = Map::new();
+        let mut reference: Vec<(String, ZerxValue)> = Vec::new();
+        assert_map_matches_reference(&map, &reference);
+
+        let keys: Vec<String> = (0..37).map(|i| format!("key-{i:02}")).collect();
+        let mut state = 0x5EED_0F1A_2B3C_4D5Eu64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+
+        for step in 0..500 {
+            let key = keys[(next() as usize) % keys.len()].clone();
+            let random = next();
+            let value = mixed_edit_value(step, random);
+            match (next() >> 32) % 8 {
+                0 => {
+                    map.insert(key.clone(), value.clone());
+                    if let Some(position) = reference.iter().position(|(k, _)| k == &key) {
+                        reference[position].1 = value;
+                    } else {
+                        reference.push((key, value));
+                    }
+                }
+                1 => {
+                    if reference.iter().any(|(k, _)| k == &key) {
+                        let (err, returned) =
+                            map.try_insert(key.clone(), value.clone()).unwrap_err();
+                        assert_eq!(err.code, ErrorCode::DUPLICATE_KEY);
+                        assert_eq!(err.path, vec![key.clone()]);
+                        assert!(returned.is_identical(&value));
+                    } else {
+                        map.try_insert(key.clone(), value.clone()).unwrap();
+                        reference.push((key, value));
+                    }
+                }
+                2 => {
+                    let target = if reference.is_empty() {
+                        key
+                    } else {
+                        match next() % 5 {
+                            0 => reference[0].0.clone(),
+                            1 => reference[reference.len() - 1].0.clone(),
+                            2 => reference[reference.len() / 2].0.clone(),
+                            _ => key,
+                        }
+                    };
+                    let expected = reference
+                        .iter()
+                        .position(|(k, _)| k == &target)
+                        .map(|position| reference.remove(position).1);
+                    let actual = map.remove(&target);
+                    match (actual, expected) {
+                        (Some(actual), Some(expected)) => {
+                            assert!(actual.is_identical(&expected));
+                        }
+                        (None, None) => {}
+                        _ => panic!("remove result diverged from the reference model"),
+                    }
+                }
+                3 => {
+                    if let Some(position) = reference.iter().position(|(k, _)| k == &key) {
+                        reference[position].1 = value.clone();
+                        *map.get_mut(&key).expect("live key must be mutable") = value;
+                    } else {
+                        assert!(map.get_mut(&key).is_none());
+                    }
+                }
+                4 => {
+                    let mut cloned = map.clone();
+                    assert_map_matches_reference(&cloned, &reference);
+                    let extra = format!("clone-only-{step}");
+                    cloned.insert(extra.clone(), ZerxValue::U64(step as u64));
+                    assert!(map.get(&extra).is_none());
+                }
+                5 => {
+                    let expected = reference
+                        .iter()
+                        .position(|(k, _)| k == &key)
+                        .map(|position| reference.remove(position).1);
+                    if let Some(expected) = expected {
+                        let actual = map.remove(&key).expect("live key must be removed");
+                        assert!(actual.is_identical(&expected));
+                        let replacement = value.clone();
+                        map.insert(key.clone(), replacement.clone());
+                        reference.push((key, replacement));
+                    } else {
+                        map.insert(key.clone(), value.clone());
+                        reference.push((key, value));
+                    }
+                }
+                6 => {
+                    let object_value = ZerxValue::Object(map.clone());
+                    let roundtrip = ZerxValue::from_serialize(&object_value).unwrap();
+                    assert!(roundtrip.is_identical(&object_value));
+                }
+                _ => {
+                    let absent = format!("absent-{step}");
+                    assert!(map.get(&absent).is_none());
+                    assert!(map.remove(&absent).is_none());
+                }
+            }
+            assert_map_matches_reference(&map, &reference);
+        }
+        assert!(!map.is_empty());
+    }
+
+    #[test]
+    fn map_100k_keys_edits_and_index_invariants() {
+        const N: usize = 100_000;
+        let keys: Vec<String> = (0..N).map(|i| format!("{i:016x}")).collect();
+        let mut map = Map::new();
+        for (i, key) in keys.iter().enumerate() {
+            map.insert(key.clone(), ZerxValue::U64(i as u64));
+        }
+        assert_eq!(map.len(), N);
+        assert_index_invariants(&map);
+        for (i, key) in keys.iter().enumerate() {
+            let got = map.get(key).expect("live key must be found");
+            assert!(got.is_identical(&ZerxValue::U64(i as u64)));
+        }
+        for i in N..N + 64 {
+            let absent = format!("{i:016x}");
+            assert!(map.get(&absent).is_none());
+        }
+
+        let removed_indices = [0usize, 1, 12_345, 54_321, N / 2, N - 2, N - 1];
+        for &index in &removed_indices {
+            let removed = map.remove(&keys[index]).expect("present key must remove");
+            assert!(removed.is_identical(&ZerxValue::U64(index as u64)));
+            assert!(map.get(&keys[index]).is_none());
+            assert_index_invariants(&map);
+        }
+        assert_eq!(map.len(), N - removed_indices.len());
+
+        let mut survivors = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !removed_indices.contains(i))
+            .map(|(i, key)| (key.as_str(), i as u64));
+        for (key, value) in map.iter() {
+            let (expected_key, expected_value) = survivors.next().expect("extra survivor");
+            assert_eq!(key, expected_key);
+            assert!(value.is_identical(&ZerxValue::U64(expected_value)));
+        }
+        assert!(survivors.next().is_none());
+
+        for (i, key) in keys.iter().enumerate() {
+            if removed_indices.contains(&i) {
+                assert!(map.get(key).is_none());
+            } else {
+                let got = map.get(key).expect("surviving key must be found");
+                assert!(got.is_identical(&ZerxValue::U64(i as u64)));
+            }
+        }
+        for (key, &position) in map.index.iter() {
+            assert_eq!(map.entries[position].0, *key);
+            assert!(std::ptr::eq(
+                map.get(key).expect("indexed key must be found"),
+                &map.entries[position].1
+            ));
+        }
+        assert_eq!(map.index.len(), map.entries.len());
+        assert!(map.remove(&keys[0]).is_none());
+        let absent = format!("{N:016x}");
+        assert!(map.remove(&absent).is_none());
+        assert_index_invariants(&map);
+    }
+
+    #[test]
+    fn map_iter_keys_values_and_accessors_borrow_backing_storage() {
+        let mut nested = Map::new();
+        nested.insert("inner", ZerxValue::I64(7));
+        let mut map = Map::new();
+        map.insert("text", ZerxValue::String("owned-text".into()));
+        map.insert("blob", ZerxValue::Bytes(vec![1, 2, 3]));
+        map.insert(
+            "items",
+            ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]),
+        );
+        map.insert("nested", ZerxValue::Object(nested));
+
+        let mut root = ZerxValue::Object(map);
+        let before = root.clone();
+        {
+            let object = root.as_object().unwrap();
+            let items: Vec<(&str, &ZerxValue)> = object.iter().collect();
+            let keys: Vec<&str> = object.keys().collect();
+            let values: Vec<&ZerxValue> = object.values().collect();
+            assert_eq!(items.len(), object.len());
+            assert_eq!(keys.len(), object.len());
+            assert_eq!(values.len(), object.len());
+            for (i, &(key, value)) in items.iter().enumerate() {
+                let _: &str = key;
+                let _: &ZerxValue = value;
+                assert!(std::ptr::eq(key.as_ptr(), keys[i].as_ptr()));
+                assert!(std::ptr::eq(value, values[i]));
+                assert!(std::ptr::eq(value, object.get(key).unwrap()));
+                assert!(std::ptr::eq(
+                    key.as_ptr(),
+                    object
+                        .keys()
+                        .find(|candidate| *candidate == key)
+                        .unwrap()
+                        .as_ptr()
+                ));
+            }
+
+            let text = object.get("text").unwrap();
+            let text_ptr = text.as_str().unwrap().as_ptr();
+            assert!(std::ptr::eq(
+                root.pointer("/text").unwrap().as_str().unwrap().as_ptr(),
+                text_ptr
+            ));
+
+            let blob = object.get("blob").unwrap();
+            let blob_ptr = blob.as_bytes().unwrap().as_ptr();
+            assert!(std::ptr::eq(
+                root.pointer("/blob").unwrap().as_bytes().unwrap().as_ptr(),
+                blob_ptr
+            ));
+
+            let items = object.get("items").unwrap();
+            let items_ptr = items.as_array().unwrap().as_ptr();
+            assert!(std::ptr::eq(
+                root.pointer("/items").unwrap().as_array().unwrap().as_ptr(),
+                items_ptr
+            ));
+
+            let nested = object.get("nested").unwrap();
+            let nested_map_ptr = nested.as_object().unwrap() as *const Map;
+            assert!(std::ptr::eq(
+                root.pointer("/nested").unwrap().as_object().unwrap(),
+                nested.as_object().unwrap()
+            ));
+            assert_eq!(
+                root.pointer("/nested").unwrap().as_object().unwrap() as *const Map,
+                nested_map_ptr
+            );
+            assert_eq!(
+                nested.as_object().unwrap().get("inner").unwrap().as_i64(),
+                Some(7)
+            );
+        }
+
+        let err = root.pointer("/missing").unwrap_err();
+        assert_eq!(err.code, ErrorCode::MISSING_PARENT);
+        assert!(root.is_identical(&before));
+        let err = root.pointer("/items/99").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INDEX_OUT_OF_RANGE);
+        assert!(root.is_identical(&before));
+        assert!(root.pointer_mut("/missing").is_err());
+        assert!(root.is_identical(&before));
+        assert!(root.pointer_mut("/items/99").is_err());
+        assert!(root.is_identical(&before));
+
+        let mut mutable = Map::new();
+        mutable.insert("k", ZerxValue::String("v".into()));
+        let entry_ptr = mutable.get("k").unwrap() as *const ZerxValue;
+        *mutable.get_mut("k").unwrap() = ZerxValue::String("changed".into());
+        assert!(std::ptr::eq(entry_ptr, mutable.get("k").unwrap()));
+        assert_eq!(mutable.get("k").unwrap().as_str(), Some("changed"));
     }
 
     // ------------------------------------------------------------------
@@ -2623,11 +3404,23 @@ mod tests {
     fn pointer_root_and_empty_key() {
         let root = object_of(&[("", ZerxValue::I64(0)), ("a", ZerxValue::I64(1))]);
         assert_eq!(root.pointer("").unwrap(), &root);
-        assert_eq!(root.pointer("/").unwrap(), &ZerxValue::I64(0));
-        assert_eq!(root.pointer("/a").unwrap(), &ZerxValue::I64(1));
+        assert!(
+            root.pointer("/").unwrap().is_identical(&ZerxValue::I64(0)),
+            "expected identical representation"
+        );
+        assert!(
+            root.pointer("/a").unwrap().is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
 
         let nested = object_of(&[("", object_of(&[("", ZerxValue::Bool(true))]))]);
-        assert_eq!(nested.pointer("//").unwrap(), &ZerxValue::Bool(true));
+        assert!(
+            nested
+                .pointer("//")
+                .unwrap()
+                .is_identical(&ZerxValue::Bool(true)),
+            "expected identical representation"
+        );
 
         // An empty segment is not a valid array index.
         let arr = ZerxValue::Array(vec![ZerxValue::I64(1)]);
@@ -2645,13 +3438,32 @@ mod tests {
             ("ü/键", ZerxValue::I64(4)),
             ("a~1b", ZerxValue::I64(5)),
         ]);
-        assert_eq!(v.pointer("/a~1b").unwrap(), &ZerxValue::I64(1));
-        assert_eq!(v.pointer("/m~0n").unwrap(), &ZerxValue::I64(2));
+        assert!(
+            v.pointer("/a~1b").unwrap().is_identical(&ZerxValue::I64(1)),
+            "expected identical representation"
+        );
+        assert!(
+            v.pointer("/m~0n").unwrap().is_identical(&ZerxValue::I64(2)),
+            "expected identical representation"
+        );
         // "~01" decodes ~1 first (no match) then ~0→~ giving "~1", not "/".
-        assert_eq!(v.pointer("/~01").unwrap(), &ZerxValue::I64(3));
-        assert_eq!(v.pointer("/ü~1键").unwrap(), &ZerxValue::I64(4));
+        assert!(
+            v.pointer("/~01").unwrap().is_identical(&ZerxValue::I64(3)),
+            "expected identical representation"
+        );
+        assert!(
+            v.pointer("/ü~1键")
+                .unwrap()
+                .is_identical(&ZerxValue::I64(4)),
+            "expected identical representation"
+        );
         // The escaped-for-itself key "a~1b" is addressed by escaping the tilde.
-        assert_eq!(v.pointer("/a~01b").unwrap(), &ZerxValue::I64(5));
+        assert!(
+            v.pointer("/a~01b")
+                .unwrap()
+                .is_identical(&ZerxValue::I64(5)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -2661,14 +3473,23 @@ mod tests {
             ("01", ZerxValue::String("leading".into())),
             ("-1", ZerxValue::String("negative".into())),
         ]);
-        assert_eq!(v.pointer("/0").unwrap(), &ZerxValue::String("zero".into()));
-        assert_eq!(
-            v.pointer("/01").unwrap(),
-            &ZerxValue::String("leading".into())
+        assert!(
+            v.pointer("/0")
+                .unwrap()
+                .is_identical(&ZerxValue::String("zero".into())),
+            "expected identical representation"
         );
-        assert_eq!(
-            v.pointer("/-1").unwrap(),
-            &ZerxValue::String("negative".into())
+        assert!(
+            v.pointer("/01")
+                .unwrap()
+                .is_identical(&ZerxValue::String("leading".into())),
+            "expected identical representation"
+        );
+        assert!(
+            v.pointer("/-1")
+                .unwrap()
+                .is_identical(&ZerxValue::String("negative".into())),
+            "expected identical representation"
         );
     }
 
@@ -2687,11 +3508,18 @@ mod tests {
             );
             m
         });
-        assert_eq!(
-            v.pointer("/items/1/name").unwrap(),
-            &ZerxValue::String("b".into())
+        assert!(
+            v.pointer("/items/1/name")
+                .unwrap()
+                .is_identical(&ZerxValue::String("b".into())),
+            "expected identical representation"
         );
-        assert_eq!(v.pointer("/matrix/1/0").unwrap(), &ZerxValue::I64(3));
+        assert!(
+            v.pointer("/matrix/1/0")
+                .unwrap()
+                .is_identical(&ZerxValue::I64(3)),
+            "expected identical representation"
+        );
     }
 
     #[test]
@@ -2795,9 +3623,17 @@ mod tests {
         ]);
 
         *v.pointer_mut("/a/0/b").unwrap() = ZerxValue::I64(9);
-        assert_eq!(v.pointer("/a/0/b").unwrap(), &ZerxValue::I64(9));
+        assert!(
+            v.pointer("/a/0/b")
+                .unwrap()
+                .is_identical(&ZerxValue::I64(9)),
+            "expected identical representation"
+        );
         *v.pointer_mut("").unwrap() = ZerxValue::Bool(true);
-        assert_eq!(v, ZerxValue::Bool(true));
+        assert!(
+            v.is_identical(&ZerxValue::Bool(true)),
+            "expected identical representation"
+        );
 
         let mut v = object_of(&[
             (
@@ -2833,6 +3669,68 @@ mod tests {
         }
     }
 
+    fn deep_arrays(depth: usize, leaf: ZerxValue) -> ZerxValue {
+        let mut v = leaf;
+        for _ in 0..depth {
+            v = ZerxValue::Array(vec![v]);
+        }
+        v
+    }
+
+    fn deep_objects(depth: usize, leaf: ZerxValue) -> ZerxValue {
+        let mut v = leaf;
+        for _ in 0..depth {
+            let mut map = Map::new();
+            map.insert("k", v);
+            v = ZerxValue::Object(map);
+        }
+        v
+    }
+
+    fn test_hash(value: &ZerxValue) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn deep_values_compare_identify_and_hash_without_stack_overflow() {
+        on_2mb_thread(|| {
+            const DEPTH: usize = 100_000;
+
+            let a = deep_arrays(DEPTH, ZerxValue::Null);
+            let b = deep_arrays(DEPTH, ZerxValue::Null);
+            assert!(a == b);
+            assert!(a.is_identical(&b));
+            assert_eq!(test_hash(&a), test_hash(&b));
+
+            let c = deep_arrays(DEPTH, ZerxValue::F64(f64::NAN));
+            assert!(a != c);
+            assert!(!a.is_identical(&c));
+            // Hashing stops descending past its fixed bound, so equality alone
+            // decides deep differences; hashing must simply stay safe.
+            let _ = test_hash(&c);
+
+            // Iterative teardown so a recursive drop cannot mask the results.
+            crate::value::dispose(a);
+            crate::value::dispose(b);
+            crate::value::dispose(c);
+
+            let d = deep_objects(DEPTH, ZerxValue::I64(1));
+            let e = deep_objects(DEPTH, ZerxValue::I64(1));
+            assert!(d == e);
+            assert!(d.is_identical(&e));
+            assert_eq!(test_hash(&d), test_hash(&e));
+            let f = deep_objects(DEPTH, ZerxValue::U64(1));
+            assert!(d == f);
+            assert!(!d.is_identical(&f));
+            crate::value::dispose(d);
+            crate::value::dispose(e);
+            crate::value::dispose(f);
+        });
+    }
+
     #[test]
     fn pointer_walks_deep_values_iteratively() {
         on_2mb_thread(|| {
@@ -2843,9 +3741,15 @@ mod tests {
             }
             let path = "/0".repeat(DEPTH);
             {
-                assert_eq!(v.pointer(&path).unwrap(), &ZerxValue::I64(7));
+                assert!(
+                    v.pointer(&path).unwrap().is_identical(&ZerxValue::I64(7)),
+                    "expected identical representation"
+                );
                 *v.pointer_mut(&path).unwrap() = ZerxValue::I64(8);
-                assert_eq!(v.pointer(&path).unwrap(), &ZerxValue::I64(8));
+                assert!(
+                    v.pointer(&path).unwrap().is_identical(&ZerxValue::I64(8)),
+                    "expected identical representation"
+                );
                 let over = format!("{path}/0");
                 assert_eq!(v.pointer(&over).unwrap_err().code, ErrorCode::INVALID_PATH);
             }
