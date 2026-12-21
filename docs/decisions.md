@@ -4,11 +4,11 @@ This file lists the project's binding design decisions. Entries are normative an
 
 ## Active
 
-### D-modifier-composition
+### D-compiled-schema-execution
 
-**Decision:** We represent a schema as one concrete `Schema` value — an enum kind plus a shared modifier/validator carrier, fronted by typed builder structs — not as a `Box<dyn SchemaType>` trait-object tree and not as a bare enum without typed builders.
-**Rationale:** Programmatic assembly needs one uniform cloneable value (which forces type erasure), an enum gives cheap exhaustive matching for export, and typed builders make type-specific methods like `.min()` uncallable on the wrong type at compile time.
-**Consequence:** Universal modifiers MUST reach every builder through one blanket trait and type-specific validators MUST stay inherent to their builder; the representation, dispatch and ownership rules live in `docs/architecture/schema-core.md` and `docs/architecture/types.md`.
+**Decision:** We assemble cheap typed schema builders and execute an explicitly compiled immutable node-id arena, not a lazy thunk graph or synchronized runtime cache.
+**Rationale:** Shared validation requires leak-free recursive ownership and immutable Send+Sync execution.
+**Consequence:** Typed builders and universal modifiers MUST remain; type-specific methods MUST remain inherent so foreign methods fail to compile.
 
 ### D-buffer-fidelity
 
@@ -18,15 +18,15 @@ This file lists the project's binding design decisions. Entries are normative an
 
 ### D-lua-schema-directed
 
-**Decision:** We validate Lua data through a schema-directed `validate_lua` that resolves Lua ambiguity (table → array vs object/record, byte string → string vs buffer) using the schema, with zerx owning the Lua input type (`zerx::lua::LuaValue`) behind a `lua` feature; we do not depend on `mlua` or carry Lua host handles in `ZerxValue`.
+**Decision:** We validate Lua data through a schema-directed `validate_lua` that resolves Lua ambiguity (table → array vs object/record, byte string → string vs buffer) using the compiled schema arena, with zerx owning the Lua input type (`zerx::lua::LuaValue`) behind a `lua` feature; we do not depend on `mlua` or carry Lua host handles in `ZerxValue`.
 **Rationale:** The Lua sibling runtime exposes only data (no functions, coroutines, or userdata) at its boundary, and the schema already carries the array-vs-object and string-vs-buffer distinction, so validation and disambiguation are a single pass.
 **Consequence:** The `lua` feature adds no external dependency; the Lua input is an owned acyclic tree, so `validate_lua` needs no data-value cycle guard; the dependency runs consumer → zerx, never the reverse.
 
-### D-strict-by-default
+### D-operation-specific-strictness
 
-**Decision:** Object validation rejects unknown properties by default (`unknown_property`), with relaxing explicit via `.passthrough()` or `.strip()`; we do not default to permissive object validation.
-**Rationale:** Rejecting unknown keys at the validation edge is a security boundary that catches typos and injected fields.
-**Consequence:** Three modes (`strict`/`passthrough`/`strip`) govern unknown keys; mode setters keep the runtime mode and the exported `additionalProperties` in sync.
+**Decision:** We reject unknown properties by default and distinguish borrowed checking from explicitly stripping owned parsing, not couple transformation to validation or default to permissive objects.
+**Rationale:** The validation boundary must catch injected fields while callers can deliberately transform owned inputs.
+**Consequence:** Borrowed checks MUST reject closed extras; parse-only stripping MUST NOT change exported validity constraints.
 
 ### D-serde-value-model
 
@@ -34,11 +34,11 @@ This file lists the project's binding design decisions. Entries are normative an
 **Rationale:** The "bastard" is exactly what serde models but JSON discards; buffers must be first-class without being made JSON-clean first.
 **Consequence:** `ZerxValue` is a single serde-bridgeable layer with full roundtrip through any serde format; the Lua input type is separate, not a `ZerxValue` layer.
 
-### D-result-only-api-with-insert-recovery
+### D-result-only-lossless-export
 
-**Decision:** Fallible operations return structured errors through `Result`, not throwing or parallel safe/throwing APIs; duplicate-rejecting map insertion additionally returns its rejected input.
-**Rationale:** Rust's `Result` and `?` provide one idiomatic failure path; rejected insertion must preserve caller ownership without embedding values in the shared error model.
-**Consequence:** Every fallible public operation MUST return `Result<_, ZerxError>`, except `Map::try_insert`, which MUST return `Result<(), (ZerxError, ZerxValue)>`. No panicking or `Option`-returning twin MAY be added. Absence from map lookup, mutable lookup or removal is a lookup result, not an operation failure. JSON Schema export remains infallible by design.
+**Decision:** Fallible operations return structured Result errors, with rejected insertion input recovery and fallible lossless JSON export, not throwing APIs or substituted export payloads.
+**Rationale:** Rust ownership requires recovery of rejected insertion values; native document fidelity precludes infallible lossy JSON export.
+**Consequence:** Fallible operations MUST return structured Result errors without panicking/Option twins; duplicate-rejecting insertion MUST return its rejected value alongside the error. Lookup absence remains a lookup result. JSON export MUST refuse loss.
 
 ### D-serde-foundation
 
@@ -46,21 +46,49 @@ This file lists the project's binding design decisions. Entries are normative an
 **Rationale:** The serde data model is the premise of the library, and `regex` is required for the arbitrary-pattern validator.
 **Consequence:** Where `regex` is used is stated in `docs/architecture/types.md`; `serde_bytes` and Lua crates stay out (`D-buffer-fidelity`, `D-lua-schema-directed`).
 
-### D-import-unknown-caller-policy
+### D-import-caller-disposition
 
-**Decision:** The disposition of unknown properties on JSON Schema import is a caller-side option in `ImportOptions`, not a schema keyword, vendor extension, or named registry policy.
-**Rationale:** JSON Schema is a validation vocabulary, not a transform vocabulary; `additionalProperties: false` says unknown properties do not belong, and whether that means reject or remove is the caller's choice — encoding it in the document would make a portable schema carry zerx-specific meaning.
-**Consequence:** Import-time behaviour that is not a statement about validity MUST enter through `ImportOptions` and MUST NOT be introduced as an `x-`-prefixed keyword; such an option MUST NOT be encoded into the exported document and MUST be re-supplied on every import; it stays orthogonal to `policy` so it composes with any registered policy.
-**Scope:** docs/architecture/json-schema.md, docs/architecture/policy.md
+**Decision:** We select unknown-property stripping through caller-owned import options, not schema keywords or global registry policies.
+**Rationale:** Schema documents describe validity; caller transformations must not redefine portable assertions.
+**Consequence:** The disposition MUST remain nonserialized and MUST be supplied again on import; it MUST NOT heal forbidden schema keywords.
 
 ### D-import-fail-closed
 
 **Decision:** We import a JSON Schema as a schema that accepts nothing the source forbids, refusing with `IMPORT_UNSUPPORTED`/`IMPORT_MALFORMED` what zerx cannot reconstruct. We do not import a wider schema, fall back to `any()`, or store an unenforced assertion keyword as `meta`.
 **Rationale:** zerx is strict by design. An imported schema that silently accepts what its source forbids is a security-boundary failure, and a refusal surfaces it to the author.
 **Consequence:** Every assertion keyword on an imported node MUST be enforced by the reconstruction, vacuous for the node's declared type, or refused; `meta` MUST carry only non-assertion keys. A deliberate narrowing, which accepts less than the source, MAY exist only where `docs/architecture/json-schema.md` names it.
-**Scope:** docs/architecture/json-schema.md, docs/architecture/policy.md
+**Scope:** docs/architecture/json-schema.md
 
 ## Superseded
+
+### D-modifier-composition
+
+**Decision:** We represent a schema as one concrete `Schema` value — an enum kind plus a shared modifier/validator carrier, fronted by typed builder structs — not as a `Box<dyn SchemaType>` trait-object tree and not as a bare enum without typed builders.
+**Rationale:** Programmatic assembly needs one uniform cloneable value (which forces type erasure), an enum gives cheap exhaustive matching for export, and typed builders make type-specific methods like `.min()` uncallable on the wrong type at compile time.
+**Consequence:** Universal modifiers MUST reach every builder through one blanket trait and type-specific validators MUST stay inherent to their builder; the representation, dispatch and ownership rules live in `docs/architecture/schema-core.md` and `docs/architecture/types.md`.
+**Superseded by:** `D-compiled-schema-execution`
+
+### D-strict-by-default
+
+**Decision:** Object validation rejects unknown properties by default (`unknown_property`), with relaxing explicit via `.passthrough()` or `.strip()`; we do not default to permissive object validation.
+**Rationale:** Rejecting unknown keys at the validation edge is a security boundary that catches typos and injected fields.
+**Consequence:** Three modes (`strict`/`passthrough`/`strip`) govern unknown keys; mode setters keep the runtime mode and the exported `additionalProperties` in sync.
+**Superseded by:** `D-operation-specific-strictness`
+
+### D-result-only-api-with-insert-recovery
+
+**Decision:** Fallible operations return structured errors through `Result`, not throwing or parallel safe/throwing APIs; duplicate-rejecting map insertion additionally returns its rejected input.
+**Rationale:** Rust's `Result` and `?` provide one idiomatic failure path; rejected insertion must preserve caller ownership without embedding values in the shared error model.
+**Consequence:** Every fallible public operation MUST return `Result<_, ZerxError>`, except `Map::try_insert`, which MUST return `Result<(), (ZerxError, ZerxValue)>`. No panicking or `Option`-returning twin MAY be added. Absence from map lookup, mutable lookup or removal is a lookup result, not an operation failure. JSON Schema export remains infallible by design.
+**Superseded by:** `D-result-only-lossless-export`
+
+### D-import-unknown-caller-policy
+
+**Decision:** The disposition of unknown properties on JSON Schema import is a caller-side option in `ImportOptions`, not a schema keyword, vendor extension, or named registry policy.
+**Rationale:** JSON Schema is a validation vocabulary, not a transform vocabulary; `additionalProperties: false` says unknown properties do not belong, and whether that means reject or remove is the caller's choice — encoding it in the document would make a portable schema carry zerx-specific meaning.
+**Consequence:** Import-time behaviour that is not a statement about validity MUST enter through `ImportOptions` and MUST NOT be introduced as an `x-`-prefixed keyword; such an option MUST NOT be encoded into the exported document and MUST be re-supplied on every import; it stays orthogonal to `policy` so it composes with any registered policy.
+**Scope:** docs/architecture/json-schema.md, docs/architecture/policy.md
+**Superseded by:** `D-import-caller-disposition`
 
 ### D-result-only-api
 

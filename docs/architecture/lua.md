@@ -2,7 +2,7 @@
 
 ## Purpose
 
-- This concern owns the zerx-owned Lua input value type (`lua::LuaValue` + `LuaTable`) and the schema-directed `validate_lua` path that disambiguates Lua data against a `Schema` and produces a serde-bridgeable `ZerxValue`.
+- This concern owns the zerx-owned Lua input value type (`lua::LuaValue` + `LuaTable`) and the schema-directed `validate_lua` path that disambiguates Lua data against a `CompiledSchema` and produces a serde-bridgeable `ZerxValue`.
 
 ## Non-Goals
 
@@ -12,7 +12,7 @@
 
 ## Consumes from
 
-- `schema-core`: `Schema` + parse flow (`validate_lua` feeds `parse_present` after the transform pass)
+- `schema-core`: `compiled graph` (schema-directed disambiguation and execution)
 - `value-model`: `ZerxValue` (the output of `validate_lua`)
 - `errors`: `ZerxError` (structured validation failure returned by `validate_lua`)
 - `types`: `object and discriminant helpers` (prestrip, object mode and discriminant keying)
@@ -23,7 +23,7 @@
 
 ## External Contracts
 
-- `Schema::validate_lua(&lua::LuaValue) -> Result<ZerxValue, ZerxError>` — schema-directed Lua validation entry point.
+- `CompiledSchema::validate_lua` — schema-directed Lua validation entry point.
 - `lua::LuaValue` and `lua::LuaTable` — the public Lua input value types; re-exported from the crate root under the `lua` feature.
 
 ## External Services
@@ -37,7 +37,7 @@
 ## Constraints
 
 - The `lua` feature MUST add no external crate dependency; `LuaValue` and `LuaTable` MUST be zerx-owned types mirroring endymion's value shape exactly.
-- `validate_lua` MUST execute two independent passes: a schema-directed transform pass (`lua_transform`) that resolves Lua ambiguity into a `ZerxValue`, followed by an unchanged `parse_present` pass that performs full schema validation.
+- `validate_lua` MUST execute two independent passes: a schema-directed transform pass (`lua_transform`) that resolves Lua ambiguity into a `ZerxValue`, followed by the owned parse engine that performs full schema validation.
 - The transform pass MUST resolve exactly two Lua ambiguities: `Bytes` → `String` or `Bytes(raw)` depending on the directing schema kind; `Table` → `Array` or `Object` depending on the directing schema kind.
 - A `Bytes` value under a string-family schema (`string`, `enumerate`, `uri`, `url`, `literal(<String>)`) MUST be decoded as UTF-8 to produce `ZerxValue::String`; non-UTF-8 bytes MUST produce `ZerxValue::Bytes`, which the parse pass rejects with that schema's own error (`TYPE_MISMATCH`, or `INVALID_LITERAL` under `literal`), with no Lua-specific error code.
 - A `Bytes` value under `buffer` MUST be kept raw as `ZerxValue::Bytes` without any decode attempt.
@@ -45,7 +45,6 @@
 - The transform pass MUST bound its schema steps with the parse pass's limit (`MAX_PARSE_DEPTH = 100`), counting every schema step, and MUST return `PARSE_DEPTH_EXCEEDED` beyond it.
 - The transform pass MUST refuse a table tree nested more than `MAX_PARSE_DEPTH` tables deep with `PARSE_DEPTH_EXCEEDED`, counting each table on the path once, whether a schema step unpacks it or it is freely converted, and counting it apart from the schema steps, so that `validate_lua` accepts exactly the value nesting `validate` accepts.
 - Freely converted tables MUST NOT add native recursion beyond that of the schema steps above them, because the value-depth and schema-step bounds are counted apart and must not stack into a deeper call chain.
-- Unwrapping `lazy` layers before a transform step MUST be bounded by the same limit and MUST return `PARSE_DEPTH_EXCEEDED` beyond it, because a lazy may resolve only to further lazies.
 - No data-value cycle guard is required; the producer (endymion) guarantees acyclic, finite trees.
 - The transform pass MUST be gate-aware: container gates (unknown-key gate for strict object, length gate for tuple, discriminator gate for discriminated union) MUST be applied before any field/element value is converted, to preserve the error-precedence contract.
 - `LUA_INVALID_KEY` MUST be raised when a hash key that becomes an object key (under `object`, `record` or a free conversion) is not a UTF-8 byte string.
@@ -58,7 +57,7 @@
 - An empty Lua table under a free-conversion schema MUST produce an empty `ZerxValue::Array` (the documented disambiguation bias).
 - The discriminator value in a `discriminated_union` MUST be mapped to an infallible scalar placeholder (`Bool`/`I64`/`String`/`Null`) before the Miss/non-keyable path builds its output object; a `Table`-valued discriminator MUST produce the `Null` placeholder, never a recursive table conversion.
 - An integral `Float` discriminator in `i128` range MUST key as its integer, and its placeholder MUST be `Null`.
-- The crate-internal `OneOf` kind MUST transform and parse a Lua value against every variant and return the transformed value only when exactly one variant succeeds; zero successes MUST yield the union error and several MUST yield `ONE_OF_AMBIGUOUS`.
+- The crate-internal `OneOf` kind MUST transform and parse a Lua value against variants until the second success and return the transformed value only when exactly one variant succeeds; zero successes MUST yield the union error and several MUST yield `ONE_OF_AMBIGUOUS`.
 
 ## Related Decisions
 

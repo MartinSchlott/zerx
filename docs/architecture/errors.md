@@ -20,7 +20,6 @@
 - `schema-core`: `ZerxError` (structured validation failure returned by the parse flow)
 - `value-model`: `ZerxError` (structured serialization/deserialization, map-editing and value-navigation failures)
 - `json-schema`: `ZerxError` (structured import failure)
-- `policy`: `ZerxError` (structured pipeline failure)
 - `lua`: `ZerxError` (structured validation failure returned by `validate_lua`)
 - `types`: `ZerxError` (validator and union failures)
 - `schema-core`: `ErrorCode` (open catalogue extended by this concern)
@@ -53,6 +52,14 @@
 - Any module MAY raise any declared code; this concern declares only the seed codes `UNKNOWN_ERROR`, `TYPE_MISMATCH` and `UNION_MISMATCH`.
 - The union-failure aggregation constructor is owned by this concern; which errors to pass and any variant-selection heuristic belong to the union type in `types`.
 
+### Compile, navigation and document failures
+
+- Compile failures MUST distinguish invalid payloads, duplicate definitions, unresolved references and non-progress cycles with structured schema paths.
+- Import/export MUST distinguish malformed grammar, unsupported assertions and lossless-export refusal.
+- Navigation MUST distinguish malformed paths from resource/depth exhaustion; Excluded MUST remain an outcome rather than an error.
+- Value-pointer syntax/index/missing-parent/scalar errors MUST retain their existing code strings and paths; their declaring homes MUST remain value-model for syntax/index/missing-parent and schema-core for the shared INVALID_PATH code.
+- The shared INVALID_PATH code MAY also be raised by schema navigation; it MUST NOT create a second conflicting declaration.
+
 ## Related Decisions
 
-- `D-result-only-api-with-insert-recovery`
+- `D-result-only-lossless-export`

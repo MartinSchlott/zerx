@@ -33,13 +33,6 @@ severity: accepted
 
 `string().regex("^a").regex("b$")` and `string().email().uuid()` carry two `pattern`/`format` fragments, which one keyword cannot hold. Since 7ebe628 such a node exports as `false` (fail closed), so it does not round-trip. Exporting the extra fragments under `allOf`, with an `allOf` import of pure string-validator fragments, was deferred by the Product Owner (Martin); the fail-closed export stays.
 
-### Missing lazy field ignores the inner schema's optional/default
-
-id: {new}
-severity: accepted
-
-`object([("a", lazy(|| string().optional()))])` and `lazy(|| string().default("d"))` both reject `{}` with `required`: `parse_field` reads only the outer lazy's modifiers. The Product Owner decided to keep this strict behaviour for now; `docs/architecture/schema-core.md` records it as an open limitation, not as a rule.
-
 ### Non-ASCII group names in patterns are refused
 
 id: {new}
@@ -65,6 +58,13 @@ Being actively worked on.
 id: zrx9bug0col0done00000001
 
 Resolved and verified.
+
+### Missing lazy field ignores the inner schema's optional/default
+
+id: {new}
+severity: accepted
+
+Resolved by removal of lazy thunks in zerx 4 development. Explicit definitions/references compile before use; requiredness and defaults follow the compiled field position. Required fields remain required even with defaults. Compiler/default, recursive-reference, nullable and replacement regression matrices passed validation; there is no lazy missing-field runtime path remaining.
 
 ### Upstream feature-off JSON text parser can round to a neighboring float
 

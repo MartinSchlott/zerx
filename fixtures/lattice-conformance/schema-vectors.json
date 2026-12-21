@@ -1,0 +1,2123 @@
+{
+  "source": {
+    "project": "lattice",
+    "path": "spec/vectors/schema.json"
+  },
+  "vocabulary": "standard",
+  "vectors": [
+    {
+      "id": "open",
+      "schema": {},
+      "import": "accepted",
+      "valid": [
+        false,
+        0,
+        1.0,
+        [],
+        {}
+      ],
+      "invalid": [
+        null,
+        [
+          null
+        ],
+        {
+          "..": 1
+        }
+      ]
+    },
+    {
+      "id": "true",
+      "schema": true,
+      "import": "accepted",
+      "valid": [
+        42
+      ]
+    },
+    {
+      "id": "false",
+      "schema": false,
+      "import": "rejected"
+    },
+    {
+      "id": "bool",
+      "schema": {
+        "type": "boolean"
+      },
+      "import": "accepted",
+      "valid": [
+        false,
+        true
+      ],
+      "invalid": [
+        0,
+        "true"
+      ]
+    },
+    {
+      "id": "integer",
+      "schema": {
+        "type": "integer"
+      },
+      "import": "accepted",
+      "valid": [
+        0,
+        -9223372036854775808,
+        18446744073709551615
+      ],
+      "invalid": [
+        1.0,
+        "1"
+      ]
+    },
+    {
+      "id": "number",
+      "schema": {
+        "type": "number"
+      },
+      "import": "accepted",
+      "valid": [
+        1,
+        1.0
+      ],
+      "invalid": [
+        false,
+        "42"
+      ]
+    },
+    {
+      "id": "float",
+      "schema": {
+        "type": "number",
+        "format": "float"
+      },
+      "import": "accepted",
+      "valid": [
+        1.0,
+        -0.0
+      ],
+      "invalid": [
+        1
+      ]
+    },
+    {
+      "id": "bounds",
+      "schema": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 3
+      },
+      "import": "accepted",
+      "valid": [
+        1,
+        3
+      ],
+      "invalid": [
+        0,
+        4
+      ]
+    },
+    {
+      "id": "unsafe-bound",
+      "schema": {
+        "type": "number",
+        "maximum": 9007199254740992
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-scalars",
+      "schema": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1
+      },
+      "import": "accepted",
+      "valid": [
+        "🎬",
+        "é"
+      ],
+      "invalid": [
+        "",
+        "é",
+        "ab"
+      ]
+    },
+    {
+      "id": "profile-digits",
+      "schema": {
+        "type": "string",
+        "pattern": "^\\d$"
+      },
+      "import": "accepted",
+      "valid": [
+        "7"
+      ],
+      "invalid": [
+        "٧",
+        "77"
+      ]
+    },
+    {
+      "id": "profile-syntax",
+      "schema": {
+        "type": "string",
+        "pattern": "["
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-lookahead",
+      "schema": {
+        "type": "string",
+        "pattern": "(?=a)a"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-reference",
+      "schema": {
+        "type": "string",
+        "pattern": "(a)\\1"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-unicode",
+      "schema": {
+        "type": "string",
+        "pattern": "\\p{L}"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-class",
+      "schema": {
+        "type": "string",
+        "pattern": "[a&&b]"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-int-bounds",
+      "schema": {
+        "type": "integer",
+        "minimum": -9223372036854775808,
+        "maximum": 18446744073709551615
+      },
+      "import": "accepted",
+      "valid": [
+        -9223372036854775808,
+        9007199254740993,
+        18446744073709551615
+      ],
+      "invalid": [
+        "0"
+      ]
+    },
+    {
+      "id": "profile-int-float-bound",
+      "schema": {
+        "type": "integer",
+        "maximum": 9007199254740992.0
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-negative-bound",
+      "schema": {
+        "type": "number",
+        "minimum": -9007199254740992
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-safe-bound",
+      "schema": {
+        "type": "number",
+        "maximum": 9007199254740991
+      },
+      "import": "accepted",
+      "valid": [
+        9007199254740991
+      ],
+      "invalid": [
+        9007199254740992
+      ]
+    },
+    {
+      "id": "profile-single-list",
+      "schema": {
+        "type": [
+          "integer"
+        ]
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "profile-type-list",
+      "schema": {
+        "type": [
+          "integer",
+          "string"
+        ]
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "text",
+      "schema": {
+        "type": "string",
+        "minLength": 2,
+        "maxLength": 3,
+        "pattern": "^a"
+      },
+      "import": "accepted",
+      "valid": [
+        "aä",
+        "abc"
+      ],
+      "invalid": [
+        "a",
+        "äa",
+        "abcd"
+      ]
+    },
+    {
+      "id": "bytes",
+      "schema": {
+        "type": "string",
+        "format": "buffer",
+        "contentMediaType": "image/jpeg"
+      },
+      "import": "accepted",
+      "invalid": [
+        "JPEG",
+        [
+          255,
+          216
+        ]
+      ],
+      "valid_buffers": [
+        [],
+        [
+          255,
+          216
+        ]
+      ]
+    },
+    {
+      "id": "bytes-length",
+      "schema": {
+        "type": "string",
+        "format": "buffer",
+        "contentMediaType": "image/jpeg",
+        "minLength": 1
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "uri",
+      "schema": {
+        "type": "string",
+        "format": "lattice-uri"
+      },
+      "import": "accepted",
+      "valid": [
+        "demo:/a",
+        "demo:/ä",
+        "demo:",
+        "demo:/%2A"
+      ],
+      "invalid": [
+        "demo",
+        "demo:/*",
+        "demo:/{a,b}",
+        "de*:",
+        "Demo:/a",
+        "demo:/..",
+        "demo:/**"
+      ]
+    },
+    {
+      "id": "general-uri",
+      "schema": {
+        "type": "string",
+        "format": "uri"
+      },
+      "import": "accepted",
+      "valid": [
+        "https://example.org/a"
+      ],
+      "invalid": [
+        "two words"
+      ]
+    },
+    {
+      "id": "url",
+      "schema": {
+        "type": "string",
+        "format": "url"
+      },
+      "import": "accepted",
+      "valid": [
+        "https://example.org/a"
+      ],
+      "invalid": [
+        "two words"
+      ]
+    },
+    {
+      "id": "email",
+      "schema": {
+        "type": "string",
+        "format": "email"
+      },
+      "import": "accepted",
+      "valid": [
+        "a@example.org"
+      ],
+      "invalid": [
+        "oops"
+      ]
+    },
+    {
+      "id": "uuid",
+      "schema": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "import": "accepted",
+      "valid": [
+        "123e4567-e89b-42d3-a456-426614174000"
+      ],
+      "invalid": [
+        "oops"
+      ]
+    },
+    {
+      "id": "json",
+      "schema": {
+        "format": "json"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "jsonschema",
+      "schema": {
+        "type": "object",
+        "format": "jsonschema"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "nested-json",
+      "schema": {
+        "type": "array",
+        "items": {
+          "format": "json"
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "nested-jsonschema",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "spec": {
+            "type": "object",
+            "format": "jsonschema"
+          }
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "annotation",
+      "schema": {
+        "type": "string",
+        "title": "Name",
+        "description": "Titel",
+        "examples": [
+          "a"
+        ],
+        "deprecated": true,
+        "readOnly": true,
+        "writeOnly": false,
+        "x-label": "Text"
+      },
+      "import": "accepted",
+      "valid": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "id": "closed",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "overwrite": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "filename"
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "filename": "x"
+        }
+      ],
+      "invalid": [
+        {},
+        {
+          "filename": "x",
+          "overwirte": true
+        }
+      ]
+    },
+    {
+      "id": "strict",
+      "schema": {
+        "type": "object",
+        "additionalProperties": false
+      },
+      "import": "accepted",
+      "valid": [
+        {}
+      ],
+      "invalid": [
+        {
+          "x": 42
+        }
+      ]
+    },
+    {
+      "id": "open-object",
+      "schema": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "x": [
+            1
+          ]
+        }
+      ],
+      "invalid": [
+        {
+          "x": null
+        }
+      ]
+    },
+    {
+      "id": "open-object-schema",
+      "schema": {
+        "type": "object",
+        "additionalProperties": {}
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "x": 1
+        }
+      ]
+    },
+    {
+      "id": "roles",
+      "schema": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "working",
+            "stopped"
+          ]
+        }
+      },
+      "import": "accepted",
+      "valid": [
+        {},
+        {
+          "coder": "idle"
+        }
+      ],
+      "invalid": [
+        {
+          "coder": "running"
+        },
+        {
+          "coder": 1
+        }
+      ]
+    },
+    {
+      "id": "mixed",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "additionalProperties": {
+          "type": "string"
+        }
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "revision": 17,
+          "planner": "working"
+        }
+      ],
+      "invalid": [
+        {
+          "revision": "17"
+        },
+        {
+          "revision": 17,
+          "a": 0
+        },
+        {}
+      ]
+    },
+    {
+      "id": "names",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "contract": {
+            "type": "integer"
+          },
+          "format": {
+            "type": "string"
+          },
+          "discriminator": {
+            "type": "string"
+          }
+        }
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "contract": 1,
+          "format": "x",
+          "discriminator": "x"
+        }
+      ]
+    },
+    {
+      "id": "array",
+      "schema": {
+        "type": "array"
+      },
+      "import": "accepted",
+      "valid": [
+        [],
+        [
+          42,
+          "a",
+          {}
+        ]
+      ],
+      "invalid": [
+        {}
+      ]
+    },
+    {
+      "id": "array-limits",
+      "schema": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 1,
+        "maxItems": 2,
+        "uniqueItems": true
+      },
+      "import": "accepted",
+      "valid": [
+        [
+          "a"
+        ],
+        [
+          "a",
+          "b"
+        ]
+      ],
+      "invalid": [
+        [],
+        [
+          1
+        ],
+        [
+          "a",
+          "a"
+        ],
+        [
+          "a",
+          "b",
+          "c"
+        ]
+      ]
+    },
+    {
+      "id": "empty-array",
+      "schema": {
+        "type": "array",
+        "items": false
+      },
+      "import": "accepted",
+      "valid": [
+        []
+      ],
+      "invalid": [
+        [
+          0
+        ]
+      ]
+    },
+    {
+      "id": "fixed",
+      "schema": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "minItems": 2
+      },
+      "import": "accepted",
+      "valid": [
+        [
+          42,
+          "a"
+        ]
+      ],
+      "invalid": [
+        [],
+        [
+          42
+        ],
+        [
+          42,
+          "a",
+          1
+        ],
+        [
+          "a",
+          42
+        ]
+      ]
+    },
+    {
+      "id": "prefix",
+      "schema": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        [],
+        [
+          42
+        ],
+        [
+          42,
+          "a"
+        ]
+      ],
+      "invalid": [
+        [
+          42,
+          "a",
+          1
+        ],
+        [
+          "a"
+        ]
+      ]
+    },
+    {
+      "id": "prefix-false",
+      "schema": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "items": false
+      },
+      "import": "accepted",
+      "valid": [
+        [],
+        [
+          42
+        ]
+      ],
+      "invalid": [
+        [
+          42,
+          "a",
+          0
+        ]
+      ]
+    },
+    {
+      "id": "prefix-open",
+      "schema": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "items": true
+      },
+      "import": "accepted",
+      "valid": [
+        [
+          42,
+          "a",
+          0
+        ]
+      ],
+      "invalid": [
+        [
+          42,
+          1
+        ]
+      ]
+    },
+    {
+      "id": "prefix-schema",
+      "schema": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "items": {}
+      },
+      "import": "accepted",
+      "valid": [
+        [
+          42,
+          "a",
+          false
+        ]
+      ]
+    },
+    {
+      "id": "prefix-tail",
+      "schema": {
+        "type": "array",
+        "prefixItems": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "items": {
+          "type": "string"
+        },
+        "uniqueItems": true
+      },
+      "import": "accepted",
+      "valid": [
+        [
+          42,
+          "a",
+          "b"
+        ]
+      ],
+      "invalid": [
+        [
+          42,
+          "a",
+          0
+        ],
+        [
+          42,
+          "a",
+          "a"
+        ]
+      ]
+    },
+    {
+      "id": "unique",
+      "schema": {
+        "type": "array",
+        "uniqueItems": true
+      },
+      "import": "accepted",
+      "valid": [
+        [
+          1,
+          1.0
+        ],
+        [
+          false,
+          0
+        ]
+      ],
+      "invalid": [
+        [
+          0.0,
+          -0.0
+        ],
+        [
+          {
+            "a": 1,
+            "b": 2
+          },
+          {
+            "b": 2,
+            "a": 1
+          }
+        ]
+      ]
+    },
+    {
+      "id": "const",
+      "schema": {
+        "const": 1
+      },
+      "import": "accepted",
+      "valid": [
+        1
+      ],
+      "invalid": [
+        1.0,
+        true
+      ]
+    },
+    {
+      "id": "zero",
+      "schema": {
+        "const": 0.0
+      },
+      "import": "accepted",
+      "valid": [
+        -0.0
+      ],
+      "invalid": [
+        0
+      ]
+    },
+    {
+      "id": "enum",
+      "schema": {
+        "enum": [
+          1,
+          2.0
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        1,
+        2.0
+      ],
+      "invalid": [
+        1.0,
+        2
+      ]
+    },
+    {
+      "id": "default",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "bitrate": {
+            "type": "integer",
+            "minimum": 64,
+            "maximum": 320,
+            "default": 192
+          }
+        },
+        "required": [
+          "filename"
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "filename": "x"
+        },
+        {
+          "filename": "x",
+          "bitrate": 320
+        }
+      ],
+      "invalid": [
+        {
+          "filename": "x",
+          "bitrate": 1
+        }
+      ]
+    },
+    {
+      "id": "required-default",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "bitrate": {
+            "type": "integer",
+            "minimum": 64,
+            "maximum": 320,
+            "default": 192
+          }
+        },
+        "required": [
+          "filename",
+          "bitrate"
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "filename": "x",
+          "bitrate": 192
+        }
+      ],
+      "invalid": [
+        {
+          "filename": "x"
+        }
+      ]
+    },
+    {
+      "id": "recursion-self",
+      "schema": {
+        "$defs": {
+          "a": {
+            "$ref": "#/$defs/a"
+          }
+        },
+        "$ref": "#/$defs/a"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "recursion-mutual",
+      "schema": {
+        "$defs": {
+          "a": {
+            "$ref": "#/$defs/b"
+          },
+          "b": {
+            "$ref": "#/$defs/a"
+          }
+        },
+        "$ref": "#/$defs/a"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "recursion-oneOf",
+      "schema": {
+        "$defs": {
+          "a": {
+            "oneOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "$ref": "#/$defs/a"
+              }
+            ]
+          }
+        },
+        "$ref": "#/$defs/a"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "recursion-anyOf",
+      "schema": {
+        "$defs": {
+          "a": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "$ref": "#/$defs/a"
+              }
+            ]
+          }
+        },
+        "$ref": "#/$defs/a"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "recursion-mixed",
+      "schema": {
+        "$defs": {
+          "a": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/a"
+                }
+              },
+              {
+                "$ref": "#/$defs/b"
+              }
+            ]
+          },
+          "b": {
+            "$ref": "#/$defs/a"
+          }
+        },
+        "$ref": "#/$defs/a"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "recursion-mutual-field",
+      "schema": {
+        "$defs": {
+          "a": {
+            "$ref": "#/$defs/b"
+          },
+          "b": {
+            "type": "object",
+            "properties": {
+              "next": {
+                "$ref": "#/$defs/a"
+              }
+            }
+          }
+        },
+        "$ref": "#/$defs/a"
+      },
+      "import": "accepted",
+      "valid": [
+        {},
+        {
+          "next": {}
+        }
+      ],
+      "invalid": [
+        {
+          "next": 1
+        }
+      ]
+    },
+    {
+      "id": "recursion-shared",
+      "schema": {
+        "$defs": {
+          "a": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "$ref": "#/$defs/b"
+              },
+              "y": {
+                "$ref": "#/$defs/b"
+              }
+            },
+            "required": [
+              "x",
+              "y"
+            ]
+          },
+          "b": {
+            "type": "integer"
+          }
+        },
+        "$ref": "#/$defs/a"
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "x": 1,
+          "y": 2
+        }
+      ],
+      "invalid": [
+        {
+          "x": 1,
+          "y": "2"
+        }
+      ]
+    },
+    {
+      "id": "tree",
+      "schema": {
+        "$defs": {
+          "node": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "children": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/node"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "children"
+            ]
+          }
+        },
+        "$ref": "#/$defs/node"
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "name": "a",
+          "children": [
+            {
+              "name": "b",
+              "children": []
+            }
+          ]
+        }
+      ],
+      "invalid": [
+        {
+          "name": "a",
+          "children": [
+            {}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "escaped-ref",
+      "schema": {
+        "$defs": {
+          "a/b~c": {
+            "type": "integer"
+          }
+        },
+        "$ref": "#/$defs/a~1b~0c"
+      },
+      "import": "accepted",
+      "valid": [
+        1
+      ],
+      "invalid": [
+        "x"
+      ]
+    },
+    {
+      "id": "any",
+      "schema": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "number"
+          }
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        42,
+        42.0
+      ],
+      "invalid": [
+        "42"
+      ]
+    },
+    {
+      "id": "one",
+      "schema": {
+        "oneOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "number"
+          }
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        42.0
+      ],
+      "invalid": [
+        42,
+        "42"
+      ]
+    },
+    {
+      "id": "offer",
+      "schema": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "accepted": {
+                "const": true
+              },
+              "run": {
+                "type": "string",
+                "format": "lattice-uri"
+              }
+            },
+            "required": [
+              "accepted",
+              "run"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "accepted": {
+                "const": false
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "accepted",
+              "reason"
+            ]
+          }
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "accepted": true,
+          "run": "demo:/run"
+        },
+        {
+          "accepted": false,
+          "reason": "busy"
+        }
+      ],
+      "invalid": [
+        {
+          "accepted": false
+        },
+        {
+          "accepted": true,
+          "reason": "busy"
+        },
+        {
+          "accepted": true,
+          "run": "demo:/runs/*"
+        }
+      ]
+    },
+    {
+      "id": "unchanged-0",
+      "schema": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "bitrate": {
+                "type": "integer",
+                "minimum": 64,
+                "maximum": 320,
+                "default": 192
+              }
+            },
+            "required": [
+              "filename"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "overwrite": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "filename"
+            ]
+          }
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "filename": "x"
+        }
+      ]
+    },
+    {
+      "id": "unchanged-1",
+      "schema": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "overwrite": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "filename"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "filename": {
+                "type": "string"
+              },
+              "bitrate": {
+                "type": "integer",
+                "minimum": 64,
+                "maximum": 320,
+                "default": 192
+              }
+            },
+            "required": [
+              "filename"
+            ]
+          }
+        ]
+      },
+      "import": "accepted",
+      "valid": [
+        {
+          "filename": "x"
+        }
+      ]
+    },
+    {
+      "id": "null",
+      "schema": {
+        "type": "null"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "nullable",
+      "schema": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "null-const",
+      "schema": {
+        "const": null
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "null-enum",
+      "schema": {
+        "enum": [
+          1,
+          null
+        ]
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "typo",
+      "schema": {
+        "type": "string",
+        "minLenght": 2
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "format-typo",
+      "schema": {
+        "type": "string",
+        "format": "bufer"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "unknown-x-format",
+      "schema": {
+        "type": "string",
+        "format": "x-date"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "record",
+      "schema": {
+        "type": "object",
+        "format": "record",
+        "additionalProperties": {
+          "type": "string"
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "bad-extra",
+      "schema": {
+        "type": "object",
+        "additionalProperties": {
+          "typo": true
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "bad-default",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "bitrate": {
+            "type": "integer",
+            "maximum": 320,
+            "default": 512
+          }
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "bad-required",
+      "schema": {
+        "type": "object",
+        "required": [
+          "missing"
+        ]
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "empty-any",
+      "schema": {
+        "anyOf": []
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "empty-one",
+      "schema": {
+        "oneOf": []
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "invalid-branch",
+      "schema": {
+        "anyOf": [
+          {},
+          {
+            "type": "string",
+            "format": "bufer"
+          }
+        ]
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "discriminator",
+      "schema": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "accepted": {
+                "const": true
+              },
+              "run": {
+                "type": "string",
+                "format": "lattice-uri"
+              }
+            },
+            "required": [
+              "accepted",
+              "run"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "accepted": {
+                "const": false
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "accepted",
+              "reason"
+            ]
+          }
+        ],
+        "discriminator": {
+          "propertyName": "accepted"
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "absent-ref",
+      "schema": {
+        "$ref": "#/$defs/n"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "external-ref",
+      "schema": {
+        "$ref": "contract:/other"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "deep-ref",
+      "schema": {
+        "$defs": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "$ref": "#/$defs/n/type"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "ref-annotation",
+      "schema": {
+        "$defs": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "$ref": "#/$defs/n",
+        "description": "Count"
+      },
+      "import": "accepted",
+      "valid": [
+        1
+      ],
+      "invalid": [
+        "1"
+      ]
+    },
+    {
+      "id": "ref-sibling",
+      "schema": {
+        "$defs": {
+          "n": {
+            "type": "integer"
+          }
+        },
+        "$ref": "#/$defs/n",
+        "type": "integer"
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "all",
+      "schema": {
+        "allOf": [
+          {
+            "type": "integer"
+          }
+        ]
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "not",
+      "schema": {
+        "not": {
+          "type": "string"
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "if",
+      "schema": {
+        "if": {
+          "type": "integer"
+        },
+        "then": {
+          "type": "integer"
+        },
+        "else": {
+          "type": "string"
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "contains",
+      "schema": {
+        "type": "array",
+        "contains": {
+          "type": "integer"
+        }
+      },
+      "import": "rejected"
+    },
+    {
+      "id": "pattern-properties",
+      "schema": {
+        "type": "object",
+        "patternProperties": {
+          "^x": {
+            "type": "string"
+          }
+        }
+      },
+      "import": "rejected"
+    }
+  ],
+  "classifications": {
+    "open": {
+      "status": "excluded",
+      "reason": "zerx standard vocabulary admits null while Lattice general domain rejects it"
+    },
+    "true": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "false": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "bool": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "integer": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "number": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "float": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "bounds": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "unsafe-bound": {
+      "status": "excluded",
+      "reason": "zerx exact numeric bounds accept 2^53 integers; Lattice safe-integer policy rejects"
+    },
+    "profile-scalars": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-digits": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-syntax": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-lookahead": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-reference": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-unicode": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-class": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-int-bounds": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-int-float-bound": {
+      "status": "excluded",
+      "reason": "zerx exact bounds accept float bounds on integer schemas; Lattice rejects"
+    },
+    "profile-negative-bound": {
+      "status": "excluded",
+      "reason": "zerx exact bounds accept negative safe bound outside float range; Lattice rejects"
+    },
+    "profile-safe-bound": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-single-list": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "profile-type-list": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "text": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "bytes": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "bytes-length": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "uri": {
+      "status": "excluded",
+      "reason": "Lattice lattice-uri custom format is not a standard zerx format"
+    },
+    "general-uri": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "url": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "email": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "uuid": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "json": {
+      "status": "excluded",
+      "reason": "zerx accepts the json format marker over an unconstrained schema; Lattice importer rejects"
+    },
+    "jsonschema": {
+      "status": "excluded",
+      "reason": "zerx supports object format jsonschema; Lattice importer rejects"
+    },
+    "nested-json": {
+      "status": "excluded",
+      "reason": "zerx accepts json format markers in nested schemas; Lattice importer rejects"
+    },
+    "nested-jsonschema": {
+      "status": "excluded",
+      "reason": "zerx supports nested jsonschema format; Lattice importer rejects"
+    },
+    "annotation": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "closed": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "strict": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "open-object": {
+      "status": "excluded",
+      "reason": "Lattice invalid vector uses null, which zerx standard domain admits"
+    },
+    "open-object-schema": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "roles": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "mixed": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "names": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "array": {
+      "status": "excluded",
+      "reason": "zerx treats absent items as closed rest; Lattice array vector accepts non-empty arrays"
+    },
+    "array-limits": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "empty-array": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "fixed": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "prefix": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "prefix-false": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "prefix-open": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "prefix-schema": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "prefix-tail": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "unique": {
+      "status": "excluded",
+      "reason": "zerx closes an absent items rest; Lattice expects open arrays"
+    },
+    "const": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "zero": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "enum": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "default": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "required-default": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "recursion-self": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "recursion-mutual": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "recursion-oneOf": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "recursion-anyOf": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "recursion-mixed": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "recursion-mutual-field": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "recursion-shared": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "tree": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "escaped-ref": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "any": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "one": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "offer": {
+      "status": "excluded",
+      "reason": "Lattice offer vector uses the custom lattice-uri format"
+    },
+    "unchanged-0": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "unchanged-1": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "null": {
+      "status": "excluded",
+      "reason": "zerx standard vocabulary admits null; Lattice importer rejects null"
+    },
+    "nullable": {
+      "status": "excluded",
+      "reason": "zerx supports [T, \"null\"] nullable form; Lattice importer rejects"
+    },
+    "null-const": {
+      "status": "excluded",
+      "reason": "zerx admits null literal under standard vocabulary; Lattice rejects null"
+    },
+    "null-enum": {
+      "status": "excluded",
+      "reason": "zerx admits null enum members under standard vocabulary; Lattice rejects null"
+    },
+    "typo": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "format-typo": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "unknown-x-format": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "record": {
+      "status": "excluded",
+      "reason": "zerx standard vocabulary accepts the record marker; Lattice importer rejects record"
+    },
+    "bad-extra": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "bad-default": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "bad-required": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "empty-any": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "empty-one": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "invalid-branch": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "discriminator": {
+      "status": "excluded",
+      "reason": "zerx accepts valid discriminator documents; Lattice importer rejects discriminator"
+    },
+    "absent-ref": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "external-ref": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "deep-ref": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "ref-annotation": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "ref-sibling": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "all": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "not": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "if": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "contains": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    },
+    "pattern-properties": {
+      "status": "implemented",
+      "reason": "matched by zerx standard vocabulary import/compile/check"
+    }
+  }
+}

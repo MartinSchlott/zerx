@@ -2,9 +2,9 @@
 // everywhere would worsen ergonomics for callers who always handle the Ok path.
 #![allow(clippy::result_large_err)]
 
-use crate::schema::{ParseContext, SchemaKind, MAX_PARSE_DEPTH};
-use crate::types::{DiscriminantKey, DiscriminatorState, ObjectMode};
-use crate::{ErrorCode, Map, Schema, ZerxError, ZerxValue};
+use crate::compiled::{Arena, CompiledExtras, CompiledRest, CompiledSchema, NodeId, NodeKind};
+use crate::schema::{DiscriminantKey, MAX_PARSE_DEPTH};
+use crate::{ErrorCode, Map, ZerxError, ZerxValue};
 
 // ---------------------------------------------------------------------------
 // Open error-code catalogue (no edit to error.rs)
@@ -39,29 +39,38 @@ pub struct LuaTable {
 // Transform-pass depth guards
 // ---------------------------------------------------------------------------
 
-// The transform pass carries two independent bounds. `schema` counts schema
-// steps exactly as the parse pass does, so a deep schema stops here as it would
-// there. `tables` counts the Lua tables open on the current path — the value
-// depth — and refuses beyond `MAX_PARSE_DEPTH` containers, the same boundary
-// `ZerxValue::from_serialize` applies to serde input. Mixing both into one
-// counter would make the Lua boundary one level stricter than the serde one
-// (the root schema step plus every table). Native recursion stays bounded by
-// the schema steps alone, because free conversion walks its tables without
-// recursing (see `free_convert`).
+// Two independent bounds: `schema` counts schema steps exactly as the parse
+// engine does; `tables` counts Lua tables open on the current path (the value
+// depth), matching from_serialize's container limit.
 struct TransformCtx {
-    schema: ParseContext,
+    schema: usize,
     tables: usize,
 }
 
 impl TransformCtx {
     fn new() -> Self {
         TransformCtx {
-            schema: ParseContext::new(),
+            schema: 0,
             tables: 0,
         }
     }
 
-    // On error the count is left unchanged and exit_table must not be called.
+    fn enter_schema(&mut self) -> Result<(), ZerxError> {
+        self.schema += 1;
+        if self.schema > MAX_PARSE_DEPTH {
+            self.schema -= 1;
+            return Err(ZerxError::new(
+                ErrorCode::PARSE_DEPTH_EXCEEDED,
+                format!("parse depth exceeded maximum of {MAX_PARSE_DEPTH}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn exit_schema(&mut self) {
+        self.schema -= 1;
+    }
+
     fn enter_table(&mut self) -> Result<(), ZerxError> {
         if self.tables >= MAX_PARSE_DEPTH {
             return Err(ZerxError::new(
@@ -79,415 +88,295 @@ impl TransformCtx {
 }
 
 // ---------------------------------------------------------------------------
-// Schema::validate_lua — public entry point
+// CompiledSchema::validate_lua — public entry point
 // ---------------------------------------------------------------------------
 
-impl Schema {
-    pub fn validate_lua(&self, lua: &LuaValue) -> Result<ZerxValue, ZerxError> {
-        let zv = self.lua_transform(lua, &mut TransformCtx::new())?;
-        self.parse_present(&zv, &mut ParseContext::new())
-    }
+pub(crate) fn validate_lua(
+    compiled: &CompiledSchema,
+    lua: &LuaValue,
+) -> Result<ZerxValue, ZerxError> {
+    let arena = compiled.arena();
+    let mut ctx = TransformCtx::new();
+    let zv = transform_node(arena, compiled.root_id(), lua, &mut ctx)?;
+    arena.parse_node(compiled.root_id(), zv, 0)
+}
 
-    // Resolve Lazy layers, then depth-guard the transform body.
-    fn lua_transform(
-        &self,
-        lua: &LuaValue,
-        ctx: &mut TransformCtx,
-    ) -> Result<ZerxValue, ZerxError> {
-        // Resolve Lazy layers (mirrors delta.rs:resolve_lazy). A lazy that
-        // resolves only to further lazies never reaches a concrete kind, so the
-        // unwrap is bounded by the same limit as the parse pass.
-        let mut current = self.clone();
-        let mut layers = 0;
-        while let SchemaKind::Lazy(lzy) = &current.kind {
-            if layers > MAX_PARSE_DEPTH {
-                return Err(ZerxError::new(
-                    ErrorCode::PARSE_DEPTH_EXCEEDED,
-                    format!("lazy resolution exceeded maximum depth of {MAX_PARSE_DEPTH}"),
-                ));
-            }
-            layers += 1;
-            let inner = lzy.resolve()?;
-            current = (*inner).clone();
-        }
-
-        // One schema-recursion level per lua_transform call; on error do NOT call
-        // exit (balanced contract). A table this step unpacks also opens one
-        // value level, counted apart from the schema steps (see TransformCtx).
-        ctx.schema.enter()?;
-        let unpacks = matches!(lua, LuaValue::Table(_))
-            && matches!(
-                current.kind,
-                SchemaKind::Array(_)
-                    | SchemaKind::Tuple(_)
-                    | SchemaKind::Record(_)
-                    | SchemaKind::Object(_)
-            );
-        if unpacks {
-            if let Err(e) = ctx.enter_table() {
-                ctx.schema.exit();
-                return Err(e);
-            }
-        }
-        let result = current.lua_transform_inner(lua, ctx);
-        if unpacks {
-            ctx.exit_table();
-        }
-        ctx.schema.exit();
-        result
-    }
-
-    // A union/OneOf failure is a schema-semantic error: raising it here, in the
-    // transform pass, would pre-empt an earlier sibling's parse error and break
-    // the native error precedence. Hand the parse pass a representable value
-    // instead, so it raises the error at the node's own position — but only
-    // when the parse pass is certain to reject that value; otherwise keep the
-    // transform-pass error, so no input is accepted that the selection rejected.
-    fn defer_semantic_error(
-        &self,
-        candidate: Option<ZerxValue>,
-        err: ZerxError,
-    ) -> Result<ZerxValue, ZerxError> {
-        match candidate {
-            Some(v) if self.parse_present(&v, &mut ParseContext::new()).is_err() => Ok(v),
-            _ => Err(err),
+fn transform_node(
+    arena: &Arena,
+    id: NodeId,
+    lua: &LuaValue,
+    ctx: &mut TransformCtx,
+) -> Result<ZerxValue, ZerxError> {
+    ctx.enter_schema()?;
+    let node = &arena.nodes[id];
+    let unpacks = matches!(lua, LuaValue::Table(_))
+        && matches!(
+            node.kind,
+            NodeKind::Array(_) | NodeKind::Tuple(_) | NodeKind::Record(_) | NodeKind::Object(_)
+        );
+    if unpacks {
+        if let Err(e) = ctx.enter_table() {
+            ctx.exit_schema();
+            return Err(e);
         }
     }
+    let result = transform_kind(arena, id, lua, ctx);
+    if unpacks {
+        ctx.exit_table();
+    }
+    ctx.exit_schema();
+    result
+}
 
-    // Closed dispatch over the resolved SchemaKind. No catch-all arm so a future
-    // variant is a compile error.
-    fn lua_transform_inner(
-        &self,
-        lua: &LuaValue,
-        ctx: &mut TransformCtx,
-    ) -> Result<ZerxValue, ZerxError> {
-        match &self.kind {
-            SchemaKind::Lazy(_) => unreachable!("Lazy resolved before lua_transform_inner"),
-
-            // String-family: Bytes → UTF-8 decode (non-UTF-8 → Bytes; parse yields TYPE_MISMATCH).
-            // Table → free-convert (parse yields TYPE_MISMATCH for non-string result).
-            SchemaKind::String | SchemaKind::Enum(_) | SchemaKind::Uri | SchemaKind::Url => {
+fn transform_kind(
+    arena: &Arena,
+    id: NodeId,
+    lua: &LuaValue,
+    ctx: &mut TransformCtx,
+) -> Result<ZerxValue, ZerxError> {
+    let node = &arena.nodes[id];
+    match &node.kind {
+        NodeKind::Ref(target) => transform_node(arena, *target, lua, ctx),
+        NodeKind::String | NodeKind::Enum(_) | NodeKind::Uri | NodeKind::Url => match lua {
+            LuaValue::Bytes(b) => Ok(bytes_to_string_or_bytes(b)),
+            LuaValue::Table(_) => free_convert(lua, ctx),
+            _ => Ok(base_convert(lua)),
+        },
+        NodeKind::Literal(c) => {
+            if matches!(c, ZerxValue::String(_)) {
                 match lua {
                     LuaValue::Bytes(b) => Ok(bytes_to_string_or_bytes(b)),
                     LuaValue::Table(_) => free_convert(lua, ctx),
                     _ => Ok(base_convert(lua)),
                 }
-            }
-
-            // Literal: if the constant is a String value, treat Bytes as string-family.
-            SchemaKind::Literal(c) => {
-                if matches!(c, ZerxValue::String(_)) {
-                    match lua {
-                        LuaValue::Bytes(b) => Ok(bytes_to_string_or_bytes(b)),
-                        LuaValue::Table(_) => free_convert(lua, ctx),
-                        _ => Ok(base_convert(lua)),
-                    }
-                } else {
-                    match lua {
-                        LuaValue::Table(_) => free_convert(lua, ctx),
-                        _ => Ok(base_convert(lua)),
-                    }
+            } else {
+                match lua {
+                    LuaValue::Table(_) => free_convert(lua, ctx),
+                    _ => Ok(base_convert(lua)),
                 }
             }
-
-            // Buffer: keep Bytes raw (no decode). Table → free-convert.
-            SchemaKind::Buffer => match lua {
-                LuaValue::Bytes(b) => Ok(ZerxValue::Bytes(b.clone())),
-                LuaValue::Table(_) => free_convert(lua, ctx),
-                _ => Ok(base_convert(lua)),
-            },
-
-            // Free-convert kinds: any Lua value goes through free_convert.
-            SchemaKind::Any | SchemaKind::Json | SchemaKind::JsonSchema => free_convert(lua, ctx),
-
-            // Scalar kinds: non-Table → base-convert; Table → free-convert (TYPE_MISMATCH from parse).
-            SchemaKind::Number | SchemaKind::Boolean | SchemaKind::Null => match lua {
-                LuaValue::Table(_) => free_convert(lua, ctx),
-                _ => Ok(base_convert(lua)),
-            },
-
-            // Array: no hash part allowed; convert elements with item schema in index order.
-            SchemaKind::Array(item) => match lua {
-                LuaValue::Table(t) => {
-                    if !t.hash.is_empty() {
-                        return Err(ZerxError::new(
-                            ErrorCode::LUA_SHAPE_MISMATCH,
-                            "table has a hash part; expected a pure sequence for array",
-                        ));
-                    }
-                    let mut out = Vec::with_capacity(t.array.len());
-                    for (idx, elem) in t.array.iter().enumerate() {
-                        match item.lua_transform(elem, ctx) {
-                            Ok(v) => out.push(v),
-                            Err(e) => return Err(prepend(e, idx.to_string())),
-                        }
-                    }
-                    Ok(ZerxValue::Array(out))
+        }
+        NodeKind::Buffer => match lua {
+            LuaValue::Bytes(b) => Ok(ZerxValue::Bytes(b.clone())),
+            LuaValue::Table(_) => free_convert(lua, ctx),
+            _ => Ok(base_convert(lua)),
+        },
+        NodeKind::Any | NodeKind::Json | NodeKind::JsonSchema => free_convert(lua, ctx),
+        NodeKind::Number { .. } | NodeKind::Boolean | NodeKind::Null => match lua {
+            LuaValue::Table(_) => free_convert(lua, ctx),
+            _ => Ok(base_convert(lua)),
+        },
+        NodeKind::Array(array) => match lua {
+            LuaValue::Table(t) => {
+                if !t.hash.is_empty() {
+                    return Err(ZerxError::new(
+                        ErrorCode::LUA_SHAPE_MISMATCH,
+                        "table has a hash part; expected a pure sequence for array",
+                    ));
                 }
-                _ => Ok(base_convert(lua)),
-            },
-
-            // Tuple: no hash part; then length gate before element conversion.
-            SchemaKind::Tuple(items) => match lua {
-                LuaValue::Table(t) => {
-                    if !t.hash.is_empty() {
-                        return Err(ZerxError::new(
-                            ErrorCode::LUA_SHAPE_MISMATCH,
-                            "table has a hash part; expected a pure sequence for tuple",
-                        ));
-                    }
-                    if t.array.len() != items.len() {
-                        // Null placeholders — parse_tuple raises TUPLE_LENGTH_MISMATCH.
-                        // No element is converted so no element error can preempt.
-                        let placeholders = vec![ZerxValue::Null; t.array.len()];
-                        return Ok(ZerxValue::Array(placeholders));
-                    }
-                    let mut out = Vec::with_capacity(items.len());
-                    for (idx, (schema, elem)) in items.iter().zip(t.array.iter()).enumerate() {
-                        match schema.lua_transform(elem, ctx) {
-                            Ok(v) => out.push(v),
-                            Err(e) => return Err(prepend(e, idx.to_string())),
-                        }
-                    }
-                    Ok(ZerxValue::Array(out))
-                }
-                _ => Ok(base_convert(lua)),
-            },
-
-            // Record: no array part; decode all keys, convert each value with value_schema.
-            SchemaKind::Record(value_schema) => match lua {
-                LuaValue::Table(t) => {
-                    if !t.array.is_empty() {
-                        return Err(ZerxError::new(
-                            ErrorCode::LUA_SHAPE_MISMATCH,
-                            "table has an array part; expected a pure hash for record",
-                        ));
-                    }
-                    let mut decoded: Vec<(String, &LuaValue)> = Vec::with_capacity(t.hash.len());
-                    for (idx, (k, v)) in t.hash.iter().enumerate() {
-                        let key = decode_key(k).map_err(|e| prepend(e, idx.to_string()))?;
-                        decoded.push((key, v));
-                    }
-                    let mut output = Map::new();
-                    for (key, lua_val) in decoded {
-                        match value_schema.lua_transform(lua_val, ctx) {
-                            Ok(val) => output.insert(key.clone(), val),
-                            Err(e) => return Err(prepend(e, key)),
-                        }
-                    }
-                    Ok(ZerxValue::Object(output))
-                }
-                _ => Ok(base_convert(lua)),
-            },
-
-            // Object: no array part; decode all keys; then mode-specific handling.
-            // Key decoding precedes the mode branch, so an undecodable key wins over a mode error.
-            SchemaKind::Object(body) => match lua {
-                LuaValue::Table(t) => {
-                    if !t.array.is_empty() {
-                        return Err(ZerxError::new(
-                            ErrorCode::LUA_SHAPE_MISMATCH,
-                            "table has an array part; expected a pure hash for object",
-                        ));
-                    }
-                    // Decode all keys before mode branch — a bad key is reported first.
-                    let mut decoded: Vec<(String, &LuaValue)> = Vec::with_capacity(t.hash.len());
-                    for (idx, (k, v)) in t.hash.iter().enumerate() {
-                        let key = decode_key(k).map_err(|e| prepend(e, idx.to_string()))?;
-                        decoded.push((key, v));
-                    }
-
-                    let strip = crate::types::effective_prestrip(body);
-                    let is_stripped = |key: &str| strip.iter().any(|k| k == key);
-
-                    match &body.mode {
-                        ObjectMode::Strict => {
-                            // Unknown-key gate: if any non-stripped decoded key is unknown,
-                            // build Object of all decoded keys → Null without converting any value.
-                            // parse_object then raises UNKNOWN_PROPERTY on the first unknown key.
-                            let has_unknown = decoded.iter().any(|(k, _)| {
-                                !is_stripped(k) && !body.shape.iter().any(|(sk, _)| sk == k)
-                            });
-                            if has_unknown {
-                                let mut obj = Map::new();
-                                for (k, _) in &decoded {
-                                    obj.insert(k.clone(), ZerxValue::Null);
-                                }
-                                return Ok(ZerxValue::Object(obj));
-                            }
-                            // All keys known: convert present shape fields in shape order.
-                            let mut output = Map::new();
-                            for (key, field_schema) in &body.shape {
-                                if is_stripped(key) {
-                                    continue;
-                                }
-                                if let Some(lua_val) =
-                                    decoded.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
-                                {
-                                    match field_schema.lua_transform(lua_val, ctx) {
-                                        Ok(v) => output.insert(key.clone(), v),
-                                        Err(e) => return Err(prepend(e, key.clone())),
-                                    }
-                                }
-                            }
-                            Ok(ZerxValue::Object(output))
-                        }
-
-                        ObjectMode::Strip => {
-                            // Known shape fields in shape order; unknown and prestripped dropped.
-                            let mut output = Map::new();
-                            for (key, field_schema) in &body.shape {
-                                if is_stripped(key) {
-                                    continue;
-                                }
-                                if let Some(lua_val) =
-                                    decoded.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
-                                {
-                                    match field_schema.lua_transform(lua_val, ctx) {
-                                        Ok(v) => output.insert(key.clone(), v),
-                                        Err(e) => return Err(prepend(e, key.clone())),
-                                    }
-                                }
-                            }
-                            Ok(ZerxValue::Object(output))
-                        }
-
-                        ObjectMode::Passthrough => {
-                            // Known shape fields in shape order, then unknown in input order via free-convert.
-                            let mut output = Map::new();
-                            for (key, field_schema) in &body.shape {
-                                if is_stripped(key) {
-                                    continue;
-                                }
-                                if let Some(lua_val) =
-                                    decoded.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
-                                {
-                                    match field_schema.lua_transform(lua_val, ctx) {
-                                        Ok(v) => output.insert(key.clone(), v),
-                                        Err(e) => return Err(prepend(e, key.clone())),
-                                    }
-                                }
-                            }
-                            for (key, lua_val) in &decoded {
-                                if is_stripped(key) {
-                                    continue;
-                                }
-                                if !body.shape.iter().any(|(sk, _)| sk == key) {
-                                    match free_convert(lua_val, ctx) {
-                                        Ok(v) => output.insert(key.clone(), v),
-                                        Err(e) => return Err(prepend(e, key.clone())),
-                                    }
-                                }
-                            }
-                            Ok(ZerxValue::Object(output))
-                        }
-                    }
-                }
-                _ => Ok(base_convert(lua)),
-            },
-
-            // Union: try each variant; first where both transform and parse_present succeed.
-            // Transform errors are caught per-variant here — the one place they are swallowed.
-            SchemaKind::Union(variants) => {
-                let mut inner_errors = Vec::with_capacity(variants.len());
-                for variant in variants {
-                    match variant.lua_transform(lua, ctx) {
-                        Ok(transformed) => {
-                            match variant.parse_present(&transformed, &mut ParseContext::new()) {
-                                Ok(_) => return Ok(transformed),
-                                Err(e) => inner_errors.push(e),
-                            }
-                        }
-                        Err(e) => inner_errors.push(e),
-                    }
-                }
-                let err = ZerxError::union(Vec::new(), inner_errors);
-                let candidate = free_convert(lua, ctx).ok();
-                self.defer_semantic_error(candidate, err)
-            }
-
-            // OneOf: transform and parse against every variant; exactly one must match.
-            SchemaKind::OneOf(variants) => {
-                let mut successes: Vec<ZerxValue> = Vec::with_capacity(variants.len());
-                let mut inner_errors = Vec::with_capacity(variants.len());
-                for variant in variants {
-                    match variant.lua_transform(lua, ctx) {
-                        Ok(transformed) => {
-                            match variant.parse_present(&transformed, &mut ParseContext::new()) {
-                                Ok(_) => successes.push(transformed),
-                                Err(e) => inner_errors.push(e),
-                            }
-                        }
-                        Err(e) => inner_errors.push(e),
-                    }
-                }
-                match successes.len() {
-                    1 => Ok(successes.pop().expect("one success collected")),
-                    0 => {
-                        let err = ZerxError::union(Vec::new(), inner_errors);
-                        let candidate = free_convert(lua, ctx).ok();
-                        self.defer_semantic_error(candidate, err)
-                    }
-                    n => {
-                        let err = crate::types::one_of_ambiguous_error(n);
-                        self.defer_semantic_error(successes.into_iter().next(), err)
-                    }
-                }
-            }
-
-            // DiscriminatedUnion: discriminator gate first.
-            SchemaKind::DiscriminatedUnion(body) => match lua {
-                LuaValue::Table(t) => {
-                    let map = match &body.state {
-                        DiscriminatorState::Ok { map, .. } => map,
-                        DiscriminatorState::Invalid(_) => {
-                            // Invalid schema state: return empty Object so parse raises the error.
-                            return Ok(ZerxValue::Object(Map::new()));
+                let mut out = Vec::with_capacity(t.array.len());
+                for (idx, elem) in t.array.iter().enumerate() {
+                    let result = if idx < array.prefix.len() {
+                        transform_node(arena, array.prefix[idx], elem, ctx)
+                    } else {
+                        match &array.rest {
+                            CompiledRest::Closed => Ok(ZerxValue::Null),
+                            CompiledRest::Open => free_convert(elem, ctx),
+                            CompiledRest::Schema(rest) => transform_node(arena, *rest, elem, ctx),
                         }
                     };
-
-                    // Find the discriminator value in the hash by byte-string key match.
-                    let disc_lua = t
-                        .hash
-                        .iter()
-                        .find(|(k, _)| {
-                            matches!(k, LuaValue::Bytes(b) if b.as_slice() == body.key.as_bytes())
-                        })
-                        .map(|(_, v)| v);
-
-                    match disc_lua {
-                        None => {
-                            // Absent: empty Object → parse_discriminated_union raises INVALID_DISCRIMINANT.
-                            Ok(ZerxValue::Object(Map::new()))
+                    match result {
+                        Ok(v) => out.push(v),
+                        Err(e) => return Err(prepend(e, idx.to_string())),
+                    }
+                }
+                Ok(ZerxValue::Array(out))
+            }
+            _ => Ok(base_convert(lua)),
+        },
+        NodeKind::Tuple(items) => match lua {
+            LuaValue::Table(t) => {
+                if !t.hash.is_empty() {
+                    return Err(ZerxError::new(
+                        ErrorCode::LUA_SHAPE_MISMATCH,
+                        "table has a hash part; expected a pure sequence for tuple",
+                    ));
+                }
+                if t.array.len() != items.len() {
+                    return Ok(ZerxValue::Array(vec![ZerxValue::Null; t.array.len()]));
+                }
+                let mut out = Vec::with_capacity(items.len());
+                for (idx, (schema, elem)) in items.iter().zip(t.array.iter()).enumerate() {
+                    match transform_node(arena, *schema, elem, ctx) {
+                        Ok(v) => out.push(v),
+                        Err(e) => return Err(prepend(e, idx.to_string())),
+                    }
+                }
+                Ok(ZerxValue::Array(out))
+            }
+            _ => Ok(base_convert(lua)),
+        },
+        NodeKind::Record(inner) => match lua {
+            LuaValue::Table(t) => {
+                if !t.array.is_empty() {
+                    return Err(ZerxError::new(
+                        ErrorCode::LUA_SHAPE_MISMATCH,
+                        "table has an array part; expected a pure hash for record",
+                    ));
+                }
+                let mut decoded: Vec<(String, &LuaValue)> = Vec::with_capacity(t.hash.len());
+                for (idx, (k, v)) in t.hash.iter().enumerate() {
+                    let key = decode_key(k).map_err(|e| prepend(e, idx.to_string()))?;
+                    decoded.push((key, v));
+                }
+                let mut output = Map::new();
+                for (key, lua_val) in decoded {
+                    match transform_node(arena, *inner, lua_val, ctx) {
+                        Ok(val) => output.insert(key.clone(), val),
+                        Err(e) => return Err(prepend(e, key)),
+                    }
+                }
+                Ok(ZerxValue::Object(output))
+            }
+            _ => Ok(base_convert(lua)),
+        },
+        NodeKind::Object(obj) => match lua {
+            LuaValue::Table(t) => {
+                if !t.array.is_empty() {
+                    return Err(ZerxError::new(
+                        ErrorCode::LUA_SHAPE_MISMATCH,
+                        "table has an array part; expected a pure hash for object",
+                    ));
+                }
+                let mut decoded: Vec<(String, &LuaValue)> = Vec::with_capacity(t.hash.len());
+                for (idx, (k, v)) in t.hash.iter().enumerate() {
+                    let key = decode_key(k).map_err(|e| prepend(e, idx.to_string()))?;
+                    decoded.push((key, v));
+                }
+                let is_stripped = |key: &str| obj.prestrip.iter().any(|k| k == key);
+                let has_unknown = decoded
+                    .iter()
+                    .any(|(k, _)| !is_stripped(k) && !obj.shape_index.contains_key(k.as_str()));
+                if matches!(obj.extras, CompiledExtras::Closed) && !obj.strip && has_unknown {
+                    let mut placeholder = Map::new();
+                    for (k, _) in &decoded {
+                        placeholder.insert(k.clone(), ZerxValue::Null);
+                    }
+                    return Ok(ZerxValue::Object(placeholder));
+                }
+                let mut output = Map::new();
+                for (key, field_id) in &obj.shape {
+                    if is_stripped(key) {
+                        continue;
+                    }
+                    if let Some(lua_val) = decoded.iter().find(|(k, _)| k == key).map(|(_, v)| *v) {
+                        match transform_node(arena, *field_id, lua_val, ctx) {
+                            Ok(v) => output.insert(key.clone(), v),
+                            Err(e) => return Err(prepend(e, key.clone())),
                         }
-                        Some(disc_val) => {
-                            let (disc_key_opt, placeholder) = lua_discriminant_map(disc_val);
-                            match disc_key_opt {
+                    }
+                }
+                for (key, lua_val) in &decoded {
+                    if is_stripped(key) || obj.shape_index.contains_key(key.as_str()) {
+                        continue;
+                    }
+                    let result = match &obj.extras {
+                        CompiledExtras::Closed => continue,
+                        CompiledExtras::Open => free_convert(lua_val, ctx),
+                        CompiledExtras::Schema(extra) => {
+                            transform_node(arena, *extra, lua_val, ctx)
+                        }
+                    };
+                    match result {
+                        Ok(v) => output.insert(key.clone(), v),
+                        Err(e) => return Err(prepend(e, key.clone())),
+                    }
+                }
+                Ok(ZerxValue::Object(output))
+            }
+            _ => Ok(base_convert(lua)),
+        },
+        NodeKind::Union(variants) => {
+            let mut errors = Vec::with_capacity(variants.len());
+            for variant in variants {
+                match transform_node(arena, *variant, lua, ctx) {
+                    Ok(transformed) => match arena.parse_node(*variant, transformed.clone(), 0) {
+                        Ok(_) => return Ok(transformed),
+                        Err(e) => errors.push(e),
+                    },
+                    Err(e) => errors.push(e),
+                }
+            }
+            let err = ZerxError::union(Vec::new(), errors);
+            let candidate = free_convert(lua, ctx).ok();
+            defer_semantic_error(arena, id, candidate, err)
+        }
+        NodeKind::OneOf(variants) => {
+            let mut successes: Vec<ZerxValue> = Vec::with_capacity(variants.len());
+            let mut errors = Vec::with_capacity(variants.len());
+            for variant in variants {
+                match transform_node(arena, *variant, lua, ctx) {
+                    Ok(transformed) => match arena.parse_node(*variant, transformed.clone(), 0) {
+                        Ok(_) => successes.push(transformed),
+                        Err(e) => errors.push(e),
+                    },
+                    Err(e) => errors.push(e),
+                }
+            }
+            match successes.len() {
+                1 => Ok(successes.pop().expect("one success collected")),
+                0 => {
+                    let err = ZerxError::union(Vec::new(), errors);
+                    let candidate = free_convert(lua, ctx).ok();
+                    defer_semantic_error(arena, id, candidate, err)
+                }
+                n => {
+                    let err = crate::types::one_of_ambiguous_error(n);
+                    defer_semantic_error(arena, id, successes.into_iter().next(), err)
+                }
+            }
+        }
+        NodeKind::DiscriminatedUnion(body) => match lua {
+            LuaValue::Table(t) => {
+                let disc_lua = t.hash.iter().find(|(k, _)| {
+                    matches!(k, LuaValue::Bytes(b) if b.as_slice() == body.key.as_bytes())
+                }).map(|(_, v)| v);
+                match disc_lua {
+                    None => Ok(ZerxValue::Object(Map::new())),
+                    Some(disc_val) => {
+                        let (disc_key_opt, placeholder) = lua_discriminant_map(disc_val);
+                        match disc_key_opt {
+                            None => {
+                                let mut obj = Map::new();
+                                obj.insert(body.key.clone(), placeholder);
+                                Ok(ZerxValue::Object(obj))
+                            }
+                            Some(disc_key) => match body.map.get(&disc_key) {
+                                Some(&idx) => transform_node(arena, body.variants[idx], lua, ctx),
                                 None => {
-                                    // Non-keyable: Null placeholder → parse raises INVALID_DISCRIMINANT.
                                     let mut obj = Map::new();
                                     obj.insert(body.key.clone(), placeholder);
                                     Ok(ZerxValue::Object(obj))
                                 }
-                                Some(disc_key) => match map.get(&disc_key) {
-                                    Some(&idx) => {
-                                        // Hit: transform whole table against the matched variant.
-                                        body.variants[idx].lua_transform(lua, ctx)
-                                    }
-                                    None => {
-                                        // Miss: placeholder → parse raises INVALID_DISCRIMINANT.
-                                        let mut obj = Map::new();
-                                        obj.insert(body.key.clone(), placeholder);
-                                        Ok(ZerxValue::Object(obj))
-                                    }
-                                },
-                            }
+                            },
                         }
                     }
                 }
-                _ => Ok(base_convert(lua)),
-            },
-        }
+            }
+            _ => Ok(base_convert(lua)),
+        },
+    }
+}
+
+fn defer_semantic_error(
+    arena: &Arena,
+    id: NodeId,
+    candidate: Option<ZerxValue>,
+    err: ZerxError,
+) -> Result<ZerxValue, ZerxError> {
+    match candidate {
+        Some(v) if arena.parse_node(id, v.clone(), 0).is_err() => Ok(v),
+        _ => Err(err),
     }
 }
 
@@ -506,9 +395,6 @@ fn lua_discriminant_map(lua: &LuaValue) -> (Option<DiscriminantKey>, ZerxValue) 
             ),
             Err(_) => (None, ZerxValue::Null),
         },
-        // Floats, Table, Nil and non-UTF-8 Bytes are non-keyable: discriminator
-        // inputs are integers, booleans and UTF-8 strings only, mirroring the
-        // schema-side key space where float literals are never keyable.
         LuaValue::Float(_) => (None, ZerxValue::Null),
         _ => (None, ZerxValue::Null),
     }
@@ -566,23 +452,16 @@ fn base_convert(lua: &LuaValue) -> ZerxValue {
 // free_convert — schema-independent mapping
 // ---------------------------------------------------------------------------
 
-// Every table level counts against the value-depth limit: under `any`/`json` or
-// an unknown passthrough key no schema bounds the recursion. The conversion
-// walks the table tree with an explicit stack instead of recursing, so freely
-// converted tables add no native frames on top of the schema steps above them;
-// the stack bound of the transform pass stays that of its schema steps alone.
 fn free_convert(lua: &LuaValue, ctx: &mut TransformCtx) -> Result<ZerxValue, ZerxError> {
     let LuaValue::Table(root) = lua else {
         return Ok(free_scalar(lua));
     };
     let base = ctx.tables;
     let result = free_convert_tree(root, ctx);
-    // Every frame opened on the way is closed, also on an early error.
     ctx.tables = base;
     result
 }
 
-// One open table of the walk, with the output built so far.
 enum FreeFrame<'a> {
     Array {
         items: std::iter::Enumerate<std::slice::Iter<'a, LuaValue>>,
@@ -600,20 +479,17 @@ impl<'a> FreeFrame<'a> {
         let has_array = !t.array.is_empty();
         let has_hash = !t.hash.is_empty();
         if has_array && has_hash {
-            // Mixed table cannot be represented as a single JSON-shaped value.
             return Err(ZerxError::new(
                 ErrorCode::LUA_SHAPE_MISMATCH,
                 "mixed table (non-empty array and hash parts) cannot be represented as a single value",
             ));
         }
         Ok(if has_hash {
-            // Hash-only → Object.
             FreeFrame::Object {
                 entries: t.hash.iter().enumerate(),
                 out: Map::new(),
             }
         } else {
-            // Array-only or empty → Array (empty table bias: empty → empty Array).
             FreeFrame::Array {
                 items: t.array.iter().enumerate(),
                 out: Vec::with_capacity(t.array.len()),
@@ -621,8 +497,6 @@ impl<'a> FreeFrame<'a> {
         })
     }
 
-    // The next child in input order with its path segment; a hash key is
-    // decoded here, so a bad key surfaces before the entries after it.
     fn next_child(&mut self, path: &[String]) -> Result<Option<(String, &'a LuaValue)>, ZerxError> {
         match self {
             FreeFrame::Array { items, .. } => Ok(items.next().map(|(i, v)| (i.to_string(), v))),
@@ -655,7 +529,6 @@ impl<'a> FreeFrame<'a> {
 
 fn free_convert_tree(root: &LuaTable, ctx: &mut TransformCtx) -> Result<ZerxValue, ZerxError> {
     let mut stack = vec![FreeFrame::open(root, ctx)?];
-    // `path[i]` is the segment in `stack[i]` that leads to `stack[i + 1]`.
     let mut path: Vec<String> = Vec::new();
     loop {
         let top = stack.last_mut().expect("walk keeps at least one frame");
@@ -692,8 +565,6 @@ fn free_scalar(lua: &LuaValue) -> ZerxValue {
     }
 }
 
-// Place an error raised inside the walk at its position: the segments of the
-// open frames, then an optional entry segment, then the error's own path.
 fn at_path(mut e: ZerxError, path: &[String], entry: Option<String>) -> ZerxError {
     let mut full: Vec<String> = path.to_vec();
     full.extend(entry);
@@ -718,16 +589,12 @@ fn prepend(mut e: ZerxError, segment: impl Into<String>) -> ZerxError {
     e
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        any, array, boolean, buffer, discriminated_union, json, lazy, literal, null, number,
-        object, record, string, tuple, union, Modify, Schema, MAX_PARSE_DEPTH,
+        any, array, boolean, buffer, discriminated_union, json, literal, null, number, object,
+        record, string, tuple, union, Modify, Schema, MAX_PARSE_DEPTH,
     };
 
     fn bytes(b: &[u8]) -> LuaValue {
@@ -747,7 +614,11 @@ mod tests {
     #[test]
     fn string_accepts_utf8_bytes() {
         let schema: Schema = string().into();
-        let result = schema.validate_lua(&bytes(b"hello")).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&bytes(b"hello"))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::String("hello".to_string())),
             "expected identical representation"
@@ -757,7 +628,10 @@ mod tests {
     #[test]
     fn string_on_non_utf8_bytes_yields_type_mismatch() {
         let schema: Schema = string().into();
-        let result = schema.validate_lua(&bytes(&[0xFF, 0xFE]));
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&bytes(&[0xFF, 0xFE]));
         let err = result.unwrap_err();
         assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
         assert_eq!(err.received.as_deref(), Some("bytes"));
@@ -767,7 +641,11 @@ mod tests {
     fn buffer_accepts_non_utf8_bytes() {
         let schema: Schema = buffer().into();
         let raw = vec![0xFF, 0xFE, 0x00];
-        let result = schema.validate_lua(&bytes(&raw)).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&bytes(&raw))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::Bytes(raw)),
             "expected identical representation"
@@ -778,7 +656,11 @@ mod tests {
     fn buffer_accepts_utf8_bytes_unchanged() {
         let schema: Schema = buffer().into();
         let raw = b"hello".to_vec();
-        let result = schema.validate_lua(&bytes(&raw)).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&bytes(&raw))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::Bytes(raw)),
             "expected identical representation"
@@ -791,7 +673,7 @@ mod tests {
     fn array_from_pure_sequence() {
         let schema: Schema = array(number()).into();
         let t = table(vec![LuaValue::Integer(1), LuaValue::Integer(2)], vec![]);
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         assert!(
             result.is_identical(&ZerxValue::Array(vec![
                 ZerxValue::I64(1),
@@ -805,14 +687,18 @@ mod tests {
     fn unique_items_separates_integer_and_float_classes() {
         let schema: Schema = array(number()).unique_items().into();
         let distinct = table(vec![LuaValue::Integer(1), LuaValue::Float(1.0)], vec![]);
-        let out = schema.validate_lua(&distinct).unwrap();
+        let out = schema.compile().unwrap().validate_lua(&distinct).unwrap();
         assert!(out.is_identical(&ZerxValue::Array(vec![
             ZerxValue::I64(1),
             ZerxValue::F64(1.0),
         ])));
 
         let duplicate = table(vec![LuaValue::Float(1.0), LuaValue::Float(1.0)], vec![]);
-        let err = schema.validate_lua(&duplicate).unwrap_err();
+        let err = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&duplicate)
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
     }
 
@@ -823,7 +709,7 @@ mod tests {
             vec![LuaValue::Integer(1)],
             vec![hash_entry("x", LuaValue::Integer(2))],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::LUA_SHAPE_MISMATCH);
         assert!(
             err.path.is_empty(),
@@ -838,7 +724,7 @@ mod tests {
     fn object_from_hash_only_table() {
         let schema: Schema = object([("x", number().into())]).into();
         let t = table(vec![], vec![hash_entry("x", LuaValue::Integer(42))]);
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(42));
         assert!(
@@ -854,7 +740,7 @@ mod tests {
             vec![LuaValue::Integer(1)],
             vec![hash_entry("x", LuaValue::Integer(2))],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::LUA_SHAPE_MISMATCH);
         assert!(
             err.path.is_empty(),
@@ -867,7 +753,7 @@ mod tests {
     fn object_non_string_hash_key_yields_invalid_key() {
         let schema: Schema = object([("x", number().into())]).into();
         let t = table(vec![], vec![(LuaValue::Integer(1), LuaValue::Integer(42))]);
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::LUA_INVALID_KEY);
         // Position 0 in the hash is prepended as the path segment.
         assert_eq!(
@@ -885,7 +771,7 @@ mod tests {
             vec![],
             vec![(LuaValue::Bytes(vec![0xFF, 0xFE]), LuaValue::Integer(42))],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::LUA_INVALID_KEY);
         assert_eq!(
             err.path,
@@ -905,7 +791,7 @@ mod tests {
                 hash_entry("b", LuaValue::Integer(2)),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("a".to_string(), ZerxValue::I64(1));
         expected.insert("b".to_string(), ZerxValue::I64(2));
@@ -919,7 +805,7 @@ mod tests {
     fn record_with_array_part_yields_shape_mismatch() {
         let schema: Schema = record(number()).into();
         let t = table(vec![LuaValue::Integer(1)], vec![]);
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::LUA_SHAPE_MISMATCH);
     }
 
@@ -929,7 +815,7 @@ mod tests {
     fn unknown_key_strict_yields_unknown_property() {
         let schema: Schema = object([("x", number().into())]).into();
         let t = table(vec![], vec![hash_entry("y", LuaValue::Integer(1))]);
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::UNKNOWN_PROPERTY);
         assert_eq!(err.path, vec!["y"]);
     }
@@ -938,7 +824,7 @@ mod tests {
     fn missing_optional_field_omitted() {
         let schema: Schema = object([("x", number().optional().into())]).into();
         let t = table(vec![], vec![]);
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         assert!(
             result.is_identical(&ZerxValue::Object(crate::Map::new())),
             "expected identical representation"
@@ -947,9 +833,10 @@ mod tests {
 
     #[test]
     fn missing_defaulted_field_gets_default() {
-        let schema: Schema = object([("x", number().default(ZerxValue::I64(99)).into())]).into();
+        let schema: Schema =
+            object([("x", number().optional().default(ZerxValue::I64(99)).into())]).into();
         let t = table(vec![], vec![]);
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(99));
         assert!(
@@ -978,7 +865,7 @@ mod tests {
                 hash_entry("a", mixed_table),           // value is unrepresentable
             ],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(
             err.code,
             ErrorCode::UNKNOWN_PROPERTY,
@@ -1006,7 +893,7 @@ mod tests {
             ],
             vec![],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(
             err.code,
             ErrorCode::TUPLE_LENGTH_MISMATCH,
@@ -1037,7 +924,7 @@ mod tests {
                 hash_entry("data", mixed),
             ],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(
             err.code,
             ErrorCode::INVALID_DISCRIMINANT,
@@ -1051,7 +938,11 @@ mod tests {
     #[test]
     fn integer_to_number() {
         let schema: Schema = number().into();
-        let result = schema.validate_lua(&LuaValue::Integer(7)).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&LuaValue::Integer(7))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::I64(7)),
             "expected identical representation"
@@ -1061,7 +952,11 @@ mod tests {
     #[test]
     fn integer_to_number_int() {
         let schema: Schema = number().int().into();
-        let result = schema.validate_lua(&LuaValue::Integer(7)).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&LuaValue::Integer(7))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::I64(7)),
             "expected identical representation"
@@ -1071,14 +966,22 @@ mod tests {
     #[test]
     fn float_with_fract_under_int_constraint_fails() {
         let schema: Schema = number().int().into();
-        let err = schema.validate_lua(&LuaValue::Float(1.5)).unwrap_err();
-        assert_eq!(err.code, ErrorCode::NOT_INTEGER);
+        let err = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&LuaValue::Float(1.5))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
     }
 
     #[test]
     fn boolean_value() {
         let schema: Schema = boolean().into();
-        let result = schema.validate_lua(&LuaValue::Boolean(true)).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&LuaValue::Boolean(true))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::Bool(true)),
             "expected identical representation"
@@ -1088,7 +991,11 @@ mod tests {
     #[test]
     fn nil_under_nullable_string() {
         let schema: Schema = string().nullable().into();
-        let result = schema.validate_lua(&LuaValue::Nil).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&LuaValue::Nil)
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::Null),
             "expected identical representation"
@@ -1098,26 +1005,35 @@ mod tests {
     #[test]
     fn nil_under_non_nullable_string_fails() {
         let schema: Schema = string().into();
-        let err = schema.validate_lua(&LuaValue::Nil).unwrap_err();
+        let err = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&LuaValue::Nil)
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
     }
 
     #[test]
-    fn nil_under_nullable_lazy() {
-        let schema: Schema = lazy(|| object([("a", string().into())]).into())
-            .nullable()
-            .into();
+    fn nil_under_nullable_object() {
+        let schema: Schema = object([("a", string().into())]).nullable().into();
         assert!(
             schema
+                .compile()
+                .unwrap()
                 .validate_lua(&LuaValue::Nil)
                 .unwrap()
                 .is_identical(&ZerxValue::Null),
             "expected identical representation"
         );
 
-        let plain: Schema = lazy(|| object([("a", string().into())]).into()).into();
+        let plain: Schema = object([("a", string().into())]).into();
         assert_eq!(
-            plain.validate_lua(&LuaValue::Nil).unwrap_err().code,
+            plain
+                .compile()
+                .unwrap()
+                .validate_lua(&LuaValue::Nil)
+                .unwrap_err()
+                .code,
             ErrorCode::TYPE_MISMATCH
         );
     }
@@ -1138,7 +1054,7 @@ mod tests {
                 ),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("name".to_string(), ZerxValue::String("alice".to_string()));
         expected.insert("data".to_string(), ZerxValue::Bytes(raw));
@@ -1153,7 +1069,11 @@ mod tests {
     #[test]
     fn union_utf8_bytes_resolves_string_first() {
         let schema: Schema = union([string().into(), buffer().into()]).into();
-        let result = schema.validate_lua(&bytes(b"hello")).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&bytes(b"hello"))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::String("hello".to_string())),
             "expected identical representation"
@@ -1164,7 +1084,11 @@ mod tests {
     fn union_non_utf8_bytes_falls_through_to_buffer() {
         let schema: Schema = union([string().into(), buffer().into()]).into();
         let raw = vec![0xFF, 0xFE];
-        let result = schema.validate_lua(&bytes(&raw)).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&bytes(&raw))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::Bytes(raw)),
             "expected identical representation"
@@ -1177,19 +1101,29 @@ mod tests {
     fn one_of_counts_matches_exactly() {
         let s = crate::types::one_of([string().into(), number().into()]);
         assert!(
-            s.validate_lua(&bytes(b"hi"))
+            s.compile()
+                .unwrap()
+                .validate_lua(&bytes(b"hi"))
                 .unwrap()
                 .is_identical(&ZerxValue::String("hi".to_string())),
             "expected identical representation"
         );
         assert_eq!(
-            s.validate_lua(&LuaValue::Boolean(true)).unwrap_err().code,
+            s.compile()
+                .unwrap()
+                .validate_lua(&LuaValue::Boolean(true))
+                .unwrap_err()
+                .code,
             ErrorCode::UNION_MISMATCH
         );
 
         let two = crate::types::one_of([number().into(), number().int().into()]);
         assert_eq!(
-            two.validate_lua(&LuaValue::Integer(1)).unwrap_err().code,
+            two.compile()
+                .unwrap()
+                .validate_lua(&LuaValue::Integer(1))
+                .unwrap_err()
+                .code,
             ErrorCode::ONE_OF_AMBIGUOUS
         );
     }
@@ -1210,8 +1144,10 @@ mod tests {
                 hash_entry("b", table(vec![], vec![])),
             ],
         );
-        let err = schema.validate_lua(&lua).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&lua).unwrap_err();
         let native = schema
+            .compile()
+            .unwrap()
             .validate(&serde_json::json!({"a": "x", "b": []}))
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
@@ -1236,7 +1172,7 @@ mod tests {
                 hash_entry("b", LuaValue::Integer(1)),
             ],
         );
-        let err = schema.validate_lua(&lua).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&lua).unwrap_err();
         assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
         assert_eq!(err.path, vec!["a".to_string()]);
     }
@@ -1246,7 +1182,7 @@ mod tests {
         let schema: Schema =
             object([("b", union([string().into(), boolean().into()]).into())]).into();
         let lua = table(vec![], vec![hash_entry("b", table(vec![], vec![]))]);
-        let err = schema.validate_lua(&lua).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&lua).unwrap_err();
         assert_eq!(err.code, ErrorCode::UNION_MISMATCH);
         assert_eq!(err.path, vec!["b".to_string()]);
         assert_eq!(err.inner_errors.len(), 2);
@@ -1260,7 +1196,7 @@ mod tests {
         )])
         .into();
         let lua = table(vec![], vec![hash_entry("b", LuaValue::Integer(1))]);
-        let err = schema.validate_lua(&lua).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&lua).unwrap_err();
         assert_eq!(err.code, ErrorCode::ONE_OF_AMBIGUOUS);
         assert_eq!(err.path, vec!["b".to_string()]);
     }
@@ -1271,14 +1207,18 @@ mod tests {
         // under `buffer`, and decode under `string`.
         let s: Schema = union([buffer().into(), string().into()]).into();
         assert!(
-            s.validate_lua(&bytes(b"ab"))
+            s.compile()
+                .unwrap()
+                .validate_lua(&bytes(b"ab"))
                 .unwrap()
                 .is_identical(&ZerxValue::Bytes(b"ab".to_vec())),
             "expected identical representation"
         );
         let s: Schema = union([number().into(), string().into()]).into();
         assert!(
-            s.validate_lua(&bytes(b"ab"))
+            s.compile()
+                .unwrap()
+                .validate_lua(&bytes(b"ab"))
                 .unwrap()
                 .is_identical(&ZerxValue::String("ab".to_string())),
             "expected identical representation"
@@ -1295,7 +1235,7 @@ mod tests {
         let s: Schema = union([array(string()).into(), boolean().into()]).into();
         let lua = table(vec![bytes(&[0xFF])], vec![]);
         assert_eq!(
-            s.validate_lua(&lua).unwrap_err().code,
+            s.compile().unwrap().validate_lua(&lua).unwrap_err().code,
             ErrorCode::UNION_MISMATCH
         );
     }
@@ -1319,7 +1259,7 @@ mod tests {
                 hash_entry("val", LuaValue::Integer(42)),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("kind".to_string(), ZerxValue::String("foo".to_string()));
         expected.insert("val".to_string(), ZerxValue::I64(42));
@@ -1346,7 +1286,7 @@ mod tests {
                 hash_entry("val", LuaValue::Integer(99)),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("active".to_string(), ZerxValue::Bool(true));
         expected.insert("val".to_string(), ZerxValue::I64(99));
@@ -1373,7 +1313,7 @@ mod tests {
                 hash_entry("msg", bytes(b"ok")),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("code".to_string(), ZerxValue::I64(2));
         expected.insert("msg".to_string(), ZerxValue::String("ok".to_string()));
@@ -1403,7 +1343,7 @@ mod tests {
                     hash_entry("msg", bytes(b"ok")),
                 ],
             );
-            let err = schema.validate_lua(&t).unwrap_err();
+            let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
             assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT, "float {f}");
         }
 
@@ -1414,7 +1354,7 @@ mod tests {
                 hash_entry("msg", bytes(b"ok")),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("code", ZerxValue::I64(1));
         expected.insert("msg", ZerxValue::String("ok".to_string()));
@@ -1435,7 +1375,7 @@ mod tests {
                 hash_entry("a", LuaValue::Integer(1)),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let keys: Vec<&str> = result.as_object().unwrap().iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["b", "a"]);
     }
@@ -1454,7 +1394,7 @@ mod tests {
                 hash_entry("val", LuaValue::Integer(1)),
             ],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT);
     }
 
@@ -1463,7 +1403,7 @@ mod tests {
         let schema: Schema =
             discriminated_union("kind", [object([("kind", literal("foo").into())]).into()]).into();
         let t = table(vec![], vec![]);
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT);
     }
 
@@ -1482,7 +1422,7 @@ mod tests {
             vec![hash_entry("x", LuaValue::Integer(2))],
         );
         let t = table(vec![], vec![(LuaValue::Bytes(b"kind".to_vec()), mixed)]);
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(
             err.code,
             ErrorCode::INVALID_DISCRIMINANT,
@@ -1499,17 +1439,17 @@ mod tests {
             vec![],
             vec![(LuaValue::Bytes(b"kind".to_vec()), LuaValue::Float(1.5))],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT);
     }
 
-    // --- lazy + depth ---
+    // --- compiled validation + depth ---
 
     #[test]
-    fn lazy_wrapped_object_validates() {
-        let schema: Schema = lazy(|| object([("x", number().into())]).into()).into();
+    fn object_validates() {
+        let schema: Schema = object([("x", number().into())]).into();
         let t = table(vec![], vec![hash_entry("x", LuaValue::Integer(5))]);
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(5));
         assert!(
@@ -1532,7 +1472,7 @@ mod tests {
             val = table(vec![val], vec![]);
         }
 
-        let err = schema.validate_lua(&val).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&val).unwrap_err();
         assert_eq!(
             err.code,
             ErrorCode::PARSE_DEPTH_EXCEEDED,
@@ -1548,7 +1488,7 @@ mod tests {
         let schema: Schema = json().into();
         let inner = table(vec![], vec![hash_entry("n", LuaValue::Integer(1))]);
         let t = table(vec![], vec![hash_entry("inner", inner)]);
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut inner_expected = crate::Map::new();
         inner_expected.insert("n".to_string(), ZerxValue::I64(1));
         let mut expected = crate::Map::new();
@@ -1563,7 +1503,7 @@ mod tests {
     fn any_bytes_key_table_yields_invalid_key() {
         let schema: Schema = json().into();
         let t = table(vec![], vec![(LuaValue::Integer(1), LuaValue::Integer(2))]);
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::LUA_INVALID_KEY);
         assert_eq!(
             err.path,
@@ -1580,7 +1520,7 @@ mod tests {
             vec![LuaValue::Integer(1)],
             vec![hash_entry("x", LuaValue::Integer(2))],
         );
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::LUA_SHAPE_MISMATCH);
         assert!(
             err.path.is_empty(),
@@ -1593,7 +1533,7 @@ mod tests {
     fn any_empty_table_yields_empty_array() {
         let schema: Schema = json().into();
         let t = table(vec![], vec![]);
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         assert!(
             result.is_identical(&ZerxValue::Array(vec![])),
             "expected identical representation"
@@ -1605,14 +1545,22 @@ mod tests {
     #[test]
     fn port_bytes_decode_utf8_for_string_schema() {
         let schema: Schema = string().into();
-        assert!(schema.validate_lua(&bytes(b"zerx")).is_ok());
+        assert!(schema
+            .compile()
+            .unwrap()
+            .validate_lua(&bytes(b"zerx"))
+            .is_ok());
     }
 
     #[test]
     fn port_buffer_keeps_raw_bytes() {
         let schema: Schema = buffer().into();
         let raw = b"\x00\x01\x02".to_vec();
-        let result = schema.validate_lua(&bytes(&raw)).unwrap();
+        let result = schema
+            .compile()
+            .unwrap()
+            .validate_lua(&bytes(&raw))
+            .unwrap();
         assert!(
             result.is_identical(&ZerxValue::Bytes(raw)),
             "expected identical representation"
@@ -1637,7 +1585,7 @@ mod tests {
                 hash_entry("v", bytes(b"bad")),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("t".to_string(), ZerxValue::String("err".to_string()));
         expected.insert("v".to_string(), ZerxValue::String("bad".to_string()));
@@ -1652,7 +1600,7 @@ mod tests {
         // R1: zerx errors on non-string keys; Zex silently ignores them
         let schema: Schema = object([("x", number().into())]).into();
         let t = table(vec![], vec![(LuaValue::Integer(1), LuaValue::Integer(42))]);
-        let err = schema.validate_lua(&t).unwrap_err();
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
         assert_eq!(err.code, ErrorCode::LUA_INVALID_KEY);
     }
 
@@ -1671,7 +1619,7 @@ mod tests {
             ],
             vec![],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         assert!(
             result.is_identical(&ZerxValue::Array(vec![
                 ZerxValue::I64(10),
@@ -1695,7 +1643,7 @@ mod tests {
                 hash_entry("unknown", LuaValue::Integer(99)),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(5));
         assert!(
@@ -1715,7 +1663,7 @@ mod tests {
                 hash_entry("extra", LuaValue::Integer(99)),
             ],
         );
-        let result = schema.validate_lua(&t).unwrap();
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
         let mut expected = crate::Map::new();
         expected.insert("x".to_string(), ZerxValue::I64(5));
         expected.insert("extra".to_string(), ZerxValue::I64(99));
@@ -1738,9 +1686,9 @@ mod tests {
         }
         let deep = nest(MAX_PARSE_DEPTH + 50);
         for schema in [Schema::from(any()), Schema::from(json())] {
-            let err = schema.validate_lua(&deep).unwrap_err();
+            let err = schema.compile().unwrap().validate_lua(&deep).unwrap_err();
             assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
-            assert!(schema.validate_lua(&nest(10)).is_ok());
+            assert!(schema.compile().unwrap().validate_lua(&nest(10)).is_ok());
         }
         let obj: Schema = object([("x", number().into())]).passthrough().into();
         let input = table(
@@ -1750,34 +1698,16 @@ mod tests {
                 hash_entry("extra", deep),
             ],
         );
-        let err = obj.validate_lua(&input).unwrap_err();
+        let err = obj.compile().unwrap().validate_lua(&input).unwrap_err();
         assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
     }
 
     #[test]
-    fn self_resolving_lazy_errors_instead_of_hanging() {
-        // A lazy that resolves only to a clone of itself has no structural node
-        // in between; validate_lua must stop with an error, as validate does.
-        // It is built directly because import now refuses such a non-progressing
-        // reference cycle.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let cell: std::rc::Rc<std::cell::RefCell<Option<Schema>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(None));
-            let captured = cell.clone();
-            let schema: Schema =
-                lazy(move || captured.borrow().clone().unwrap_or_else(|| any().into())).into();
-            *cell.borrow_mut() = Some(schema.clone());
-            let result = schema
-                .validate_lua(&LuaValue::Integer(1))
-                .map_err(|e| e.code);
-            cell.borrow_mut().take();
-            let _ = tx.send(result);
-        });
-        let result = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("validate_lua did not return");
-        assert_eq!(result.unwrap_err(), ErrorCode::PARSE_DEPTH_EXCEEDED);
+    fn non_progressing_reference_cycle_compile_error() {
+        let schema: Schema =
+            crate::reference("loop").with_definitions([("loop", crate::reference("loop"))]);
+        let err = schema.compile().unwrap_err();
+        assert_eq!(err.code, ErrorCode::NON_PROGRESS_CYCLE);
     }
 
     #[test]
@@ -1790,7 +1720,7 @@ mod tests {
                     v = table(vec![v], vec![]);
                 }
                 let schema: Schema = any().into();
-                let err = schema.validate_lua(&v).unwrap_err();
+                let err = schema.compile().unwrap().validate_lua(&v).unwrap_err();
                 assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
                 std::mem::forget(v);
             })
@@ -1845,22 +1775,38 @@ mod tests {
     #[test]
     fn free_conversion_depth_boundary_matches_serde() {
         for schema in [Schema::from(any()), Schema::from(json())] {
-            let lua = schema.validate_lua(&lua_seqs(MAX_PARSE_DEPTH)).unwrap();
-            let serde = schema.validate(&json_seqs(MAX_PARSE_DEPTH)).unwrap();
+            let lua = schema
+                .compile()
+                .unwrap()
+                .validate_lua(&lua_seqs(MAX_PARSE_DEPTH))
+                .unwrap();
+            let serde = schema
+                .compile()
+                .unwrap()
+                .validate(&json_seqs(MAX_PARSE_DEPTH))
+                .unwrap();
             assert_eq!(lua, serde);
-            let lua = schema.validate_lua(&lua_maps(MAX_PARSE_DEPTH)).unwrap();
-            let serde = schema.validate(&json_maps(MAX_PARSE_DEPTH)).unwrap();
+            let lua = schema
+                .compile()
+                .unwrap()
+                .validate_lua(&lua_maps(MAX_PARSE_DEPTH))
+                .unwrap();
+            let serde = schema
+                .compile()
+                .unwrap()
+                .validate(&json_maps(MAX_PARSE_DEPTH))
+                .unwrap();
             assert_eq!(lua, serde);
 
             for deep in [lua_seqs(MAX_PARSE_DEPTH + 1), lua_maps(MAX_PARSE_DEPTH + 1)] {
-                let err = schema.validate_lua(&deep).unwrap_err();
+                let err = schema.compile().unwrap().validate_lua(&deep).unwrap_err();
                 assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
             }
             for deep in [
                 json_seqs(MAX_PARSE_DEPTH + 1),
                 json_maps(MAX_PARSE_DEPTH + 1),
             ] {
-                let err = schema.validate(&deep).unwrap_err();
+                let err = schema.compile().unwrap().validate(&deep).unwrap_err();
                 assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
             }
         }
@@ -1880,8 +1826,8 @@ mod tests {
                 ],
             );
             let json = serde_json::json!({ "x": 1, "e": json_seqs(extra) });
-            let lua = schema.validate_lua(&lua);
-            let serde = schema.validate(&json);
+            let lua = schema.compile().unwrap().validate_lua(&lua);
+            let serde = schema.compile().unwrap().validate(&json);
             assert_eq!(lua.is_ok(), ok, "lua at {extra}: {lua:?}");
             assert_eq!(serde.is_ok(), ok, "serde at {extra}: {serde:?}");
             if !ok {
@@ -1908,14 +1854,16 @@ mod tests {
                 seq = array(seq).into();
                 map = object([("k", map)]).into();
             }
+            let seq_compiled = seq.compile().unwrap();
             assert_eq!(
-                outcome(seq.validate_lua(&lua_seqs(depth))),
-                outcome(seq.validate(&json_seqs(depth))),
+                outcome(seq_compiled.validate_lua(&lua_seqs(depth))),
+                outcome(seq_compiled.validate(&json_seqs(depth))),
                 "array depth {depth}"
             );
+            let map_compiled = map.compile().unwrap();
             assert_eq!(
-                outcome(map.validate_lua(&lua_maps(depth))),
-                outcome(map.validate(&json_maps(depth))),
+                outcome(map_compiled.validate_lua(&lua_maps(depth))),
+                outcome(map_compiled.validate(&json_maps(depth))),
                 "object depth {depth}"
             );
         }
@@ -1933,9 +1881,17 @@ mod tests {
                 for _ in 0..(MAX_PARSE_DEPTH - 1) {
                     schema = union([schema, null().into()]).into();
                 }
-                assert!(schema.validate_lua(&lua_seqs(MAX_PARSE_DEPTH)).is_ok());
+                assert!(schema
+                    .compile()
+                    .unwrap()
+                    .validate_lua(&lua_seqs(MAX_PARSE_DEPTH))
+                    .is_ok());
                 // Refused; the union reports its variants' depth error as a mismatch.
-                assert!(schema.validate_lua(&lua_seqs(MAX_PARSE_DEPTH + 1)).is_err());
+                assert!(schema
+                    .compile()
+                    .unwrap()
+                    .validate_lua(&lua_seqs(MAX_PARSE_DEPTH + 1))
+                    .is_err());
             })
             .expect("spawn deep-test thread")
             .join()

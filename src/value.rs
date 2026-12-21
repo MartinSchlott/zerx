@@ -199,7 +199,7 @@ impl FromIterator<(String, ZerxValue)> for Map {
 // ZerxValue
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum ZerxValue {
     Null,
     Bool(bool),
@@ -213,6 +213,63 @@ pub enum ZerxValue {
     Bytes(Vec<u8>),
     Array(Vec<ZerxValue>),
     Object(Map),
+}
+
+/// Test-only payload copy probes. The counters are thread-local so parallel
+/// tests cannot contaminate each other's zero-copy measurements.
+#[cfg(test)]
+pub(crate) mod clone_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STRING_CLONES: Cell<usize> = const { Cell::new(0) };
+        static BYTES_CLONES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note_string() {
+        let _ = STRING_CLONES.try_with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn note_bytes() {
+        let _ = BYTES_CLONES.try_with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn reset() {
+        let _ = STRING_CLONES.try_with(|c| c.set(0));
+        let _ = BYTES_CLONES.try_with(|c| c.set(0));
+    }
+
+    pub(crate) fn counts() -> (usize, usize) {
+        let strings = STRING_CLONES.try_with(|c| c.get()).unwrap_or(0);
+        let bytes = BYTES_CLONES.try_with(|c| c.get()).unwrap_or(0);
+        (strings, bytes)
+    }
+}
+
+impl Clone for ZerxValue {
+    fn clone(&self) -> Self {
+        match self {
+            ZerxValue::Null => ZerxValue::Null,
+            ZerxValue::Bool(v) => ZerxValue::Bool(*v),
+            ZerxValue::I64(v) => ZerxValue::I64(*v),
+            ZerxValue::U64(v) => ZerxValue::U64(*v),
+            ZerxValue::I128(v) => ZerxValue::I128(*v),
+            ZerxValue::U128(v) => ZerxValue::U128(*v),
+            ZerxValue::F64(v) => ZerxValue::F64(*v),
+            ZerxValue::String(s) => {
+                #[cfg(test)]
+                clone_probe::note_string();
+                ZerxValue::String(s.clone())
+            }
+            ZerxValue::Bytes(b) => {
+                #[cfg(test)]
+                clone_probe::note_bytes();
+                ZerxValue::Bytes(b.clone())
+            }
+            ZerxValue::Array(items) => ZerxValue::Array(items.clone()),
+            ZerxValue::Object(map) => ZerxValue::Object(map.clone()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -575,20 +632,74 @@ impl ZerxValue {
     /// addresses the root. The pointer is parsed in full before any navigation,
     /// so malformed syntax fails without inspecting the tree.
     pub fn pointer(&self, path: &str) -> Result<&ZerxValue, ZerxError> {
-        let segments = crate::delta::parse_pointer(path)?;
+        let segments = parse_pointer(path)?;
         walk_pointer(self, &segments)
     }
 
     /// Resolve an RFC 6901 JSON Pointer to a mutable position. Navigation never
     /// mutates; a failing pointer leaves the tree exactly as it was.
     pub fn pointer_mut(&mut self, path: &str) -> Result<&mut ZerxValue, ZerxError> {
-        let segments = crate::delta::parse_pointer(path)?;
+        let segments = parse_pointer(path)?;
         walk_pointer_mut(self, &segments)
     }
 }
 
+impl ErrorCode {
+    pub const INVALID_POINTER: ErrorCode = ErrorCode::new("invalid_pointer");
+    pub const INDEX_OUT_OF_RANGE: ErrorCode = ErrorCode::new("index_out_of_range");
+    pub const MISSING_PARENT: ErrorCode = ErrorCode::new("missing_parent");
+}
+
+/// RFC 6901 JSON Pointer parser shared by value access. Errors use the
+/// value-pointer code catalogue, separate from schema navigation paths.
+pub(crate) fn parse_pointer(path: &str) -> Result<Vec<String>, ZerxError> {
+    if path.is_empty() {
+        return Ok(vec![]);
+    }
+    if !path.starts_with('/') {
+        return Err(ZerxError::new(
+            ErrorCode::INVALID_POINTER,
+            format!("JSON Pointer must be empty or start with '/'; got {path:?}"),
+        ));
+    }
+    let mut segments = Vec::new();
+    for seg in path[1..].split('/') {
+        let mut chars = seg.chars();
+        while let Some(c) = chars.next() {
+            if c == '~' && !matches!(chars.next(), Some('0') | Some('1')) {
+                return Err(ZerxError::new(
+                    ErrorCode::INVALID_POINTER,
+                    format!("JSON Pointer segment has an invalid '~' escape; got {seg:?}"),
+                ));
+            }
+        }
+        segments.push(seg.replace("~1", "/").replace("~0", "~"));
+    }
+    Ok(segments)
+}
+
+pub(crate) fn parse_index(seg: &str, consumed: &[String]) -> Result<usize, ZerxError> {
+    if seg.is_empty()
+        || !seg.bytes().all(|b| b.is_ascii_digit())
+        || (seg.len() > 1 && seg.starts_with('0'))
+    {
+        return Err(ZerxError::new(
+            ErrorCode::INVALID_POINTER,
+            format!("array/tuple index must be a non-negative decimal integer; got {seg:?}"),
+        )
+        .at(consumed.to_vec()));
+    }
+    seg.parse::<usize>().map_err(|_| {
+        ZerxError::new(
+            ErrorCode::INVALID_POINTER,
+            format!("array/tuple index is out of representable range: {seg:?}"),
+        )
+        .at(consumed.to_vec())
+    })
+}
+
 // Path of a failed navigation step: every segment already consumed plus the
-// failing one, matching delta's error paths.
+// failing one.
 fn error_path_at(consumed: &[std::string::String], seg: &str) -> Vec<std::string::String> {
     let mut path = consumed.to_vec();
     path.push(seg.to_owned());
@@ -596,9 +707,8 @@ fn error_path_at(consumed: &[std::string::String], seg: &str) -> Vec<std::string
 }
 
 // Iterative pointer navigation. Iteration (rather than recursion) keeps
-// caller-built deep values from adding stack risk; `delta`'s `replace` rebuilds
-// recursively, but read/mutable access needs no such pass. Errors carry the
-// same paths and descriptors as delta navigation.
+// caller-built deep values from adding stack risk; read and mutable access
+// need no rebuild pass. Errors carry the failing path and value descriptor.
 fn walk_pointer<'a>(
     root: &'a ZerxValue,
     segments: &[std::string::String],
@@ -622,7 +732,7 @@ fn walk_pointer<'a>(
                 }
             },
             ZerxValue::Array(items) => {
-                let idx = crate::delta::parse_index(seg, &consumed)?;
+                let idx = parse_index(seg, &consumed)?;
                 if idx >= items.len() {
                     return Err(ZerxError::new(
                         ErrorCode::INDEX_OUT_OF_RANGE,
@@ -675,7 +785,7 @@ fn walk_pointer_mut<'a>(
                 }
             },
             ZerxValue::Array(items) => {
-                let idx = crate::delta::parse_index(seg, &consumed)?;
+                let idx = parse_index(seg, &consumed)?;
                 if idx >= items.len() {
                     return Err(ZerxError::new(
                         ErrorCode::INDEX_OUT_OF_RANGE,

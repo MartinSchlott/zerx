@@ -4,9 +4,12 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::schema::{BuilderInner, Schema, SchemaKind, Validator, MAX_PARSE_DEPTH};
+use crate::schema::{
+    ArrayBody, ArrayRest, BuilderInner, DiscriminantKey, DiscriminatedUnionBody,
+    DiscriminatorState, Extras, ObjectBody, Schema, SchemaKind, Validator, MAX_PARSE_DEPTH,
+};
 use crate::value::{dispose, value_depth};
 use crate::{ErrorCode, ZerxError, ZerxValue};
 
@@ -25,10 +28,22 @@ impl ErrorCode {
     pub const NUMBER_TOO_LARGE: ErrorCode = ErrorCode::new("number_too_large");
     pub const NOT_INTEGER: ErrorCode = ErrorCode::new("not_integer");
     pub const INVALID_ENUM_VALUE: ErrorCode = ErrorCode::new("invalid_enum_value");
+    pub const UNKNOWN_PROPERTY: ErrorCode = ErrorCode::new("unknown_property");
+    pub const ARRAY_TOO_SHORT: ErrorCode = ErrorCode::new("array_too_short");
+    pub const ARRAY_TOO_LONG: ErrorCode = ErrorCode::new("array_too_long");
+    pub const ARRAY_NOT_UNIQUE: ErrorCode = ErrorCode::new("array_not_unique");
+    pub const TUPLE_LENGTH_MISMATCH: ErrorCode = ErrorCode::new("tuple_length_mismatch");
+    pub const INVALID_LITERAL: ErrorCode = ErrorCode::new("invalid_literal");
+    pub const INVALID_DISCRIMINANT: ErrorCode = ErrorCode::new("invalid_discriminant");
+    pub const INVALID_DISCRIMINATED_UNION: ErrorCode =
+        ErrorCode::new("invalid_discriminated_union");
+    pub const ONE_OF_AMBIGUOUS: ErrorCode = ErrorCode::new("one_of_ambiguous");
+    pub const INVALID_URI: ErrorCode = ErrorCode::new("invalid_uri");
+    pub const INVALID_URL: ErrorCode = ErrorCode::new("invalid_url");
 }
 
 // ---------------------------------------------------------------------------
-// type_tag helper
+// Shared type diagnostics
 // ---------------------------------------------------------------------------
 
 pub(crate) fn type_tag(value: &ZerxValue) -> &'static str {
@@ -47,10 +62,6 @@ pub(crate) fn type_tag(value: &ZerxValue) -> &'static str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// numeric_as_f64 helper
-// ---------------------------------------------------------------------------
-
 fn numeric_as_f64(value: &ZerxValue) -> Option<f64> {
     match value {
         ZerxValue::I64(n) => Some(*n as f64),
@@ -62,78 +73,14 @@ fn numeric_as_f64(value: &ZerxValue) -> Option<f64> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Type-check delegate functions (called from SchemaKind dispatch)
-// ---------------------------------------------------------------------------
-
-pub(crate) fn check_string(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::String(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected string")
-            .expected("string")
-            .received(type_tag(value))),
-    }
-}
-
-pub(crate) fn check_number(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_) => Ok(()),
-        ZerxValue::F64(n) if n.is_finite() => Ok(()),
-        ZerxValue::F64(_) => Err(ZerxError::new(
-            ErrorCode::TYPE_MISMATCH,
-            "expected finite number",
-        )
-        .expected("number")
-        .received(type_tag(value))),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected number")
-            .expected("number")
-            .received(type_tag(value))),
-    }
-}
-
-pub(crate) fn check_boolean(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::Bool(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected boolean")
-            .expected("boolean")
-            .received(type_tag(value))),
-    }
-}
-
-pub(crate) fn check_enum(value: &ZerxValue, set: &[String]) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::String(s) => {
-            if set.iter().any(|v| v == s) {
-                Ok(())
-            } else {
-                let allowed = set.join(", ");
-                Err(ZerxError::new(
-                    ErrorCode::INVALID_ENUM_VALUE,
-                    "value is not an allowed enum value",
-                )
-                .expected(allowed)
-                .received(type_tag(value)))
-            }
-        }
-        _ => Err(
-            ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected string (enum)")
-                .expected("string (enum)")
-                .received(type_tag(value)),
-        ),
-    }
-}
-
-pub(crate) fn check_null(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::Null => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected null")
-            .expected("null")
-            .received(type_tag(value))),
-    }
+fn type_mismatch(expected: &str, value: &ZerxValue) -> ZerxError {
+    ZerxError::new(ErrorCode::TYPE_MISMATCH, format!("expected {expected}"))
+        .expected(expected)
+        .received(type_tag(value))
 }
 
 // ---------------------------------------------------------------------------
-// Concrete validators — String
+// Public built-in validators (Send + Sync, Arc-backed in compiled nodes)
 // ---------------------------------------------------------------------------
 
 pub(crate) struct MinLength(pub usize);
@@ -154,11 +101,14 @@ impl Validator for MinLength {
 
     fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
-        m.insert(
-            "minLength".to_owned(),
-            serde_json::Value::Number(self.0.into()),
-        );
+        m.insert("minLength".to_owned(), serde_json::Value::from(self.0));
         m
+    }
+
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("minLength", ZerxValue::U64(self.0 as u64));
+        Some(ZerxValue::Object(m))
     }
 }
 
@@ -177,17 +127,16 @@ impl Validator for MaxLength {
 
     fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
-        m.insert(
-            "maxLength".to_owned(),
-            serde_json::Value::Number(self.0.into()),
-        );
+        m.insert("maxLength".to_owned(), serde_json::Value::from(self.0));
         m
     }
-}
 
-// ---------------------------------------------------------------------------
-// Pattern validator
-// ---------------------------------------------------------------------------
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("maxLength", ZerxValue::U64(self.0 as u64));
+        Some(ZerxValue::Object(m))
+    }
+}
 
 enum PatternState {
     Ok(regex::Regex),
@@ -241,16 +190,17 @@ impl Validator for Pattern {
         );
         m
     }
-}
 
-// ---------------------------------------------------------------------------
-// Email validator (hand-rolled)
-// ---------------------------------------------------------------------------
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("pattern", ZerxValue::String(self.source.clone()));
+        Some(ZerxValue::Object(m))
+    }
+}
 
 pub(crate) struct Email;
 
-fn is_valid_email(s: &str) -> bool {
-    // Non-empty run, @, non-empty run, ., non-empty run; no whitespace or @ in runs.
+pub(crate) fn is_valid_email(s: &str) -> bool {
     let at = match s.find('@') {
         Some(i) => i,
         None => return false,
@@ -295,16 +245,17 @@ impl Validator for Email {
         );
         m
     }
-}
 
-// ---------------------------------------------------------------------------
-// Uuid validator (hand-rolled)
-// ---------------------------------------------------------------------------
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("format", ZerxValue::String("email".to_owned()));
+        Some(ZerxValue::Object(m))
+    }
+}
 
 pub(crate) struct Uuid;
 
-fn is_valid_uuid(s: &str) -> bool {
-    // 8-4-4-4-12 hex chars with dashes at positions 8, 13, 18, 23
+pub(crate) fn is_valid_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 36 {
         return false;
@@ -342,36 +293,65 @@ impl Validator for Uuid {
         );
         m
     }
+
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("format", ZerxValue::String("uuid".to_owned()));
+        Some(ZerxValue::Object(m))
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Concrete validators — Number
+// Exact numeric bounds
 // ---------------------------------------------------------------------------
 
-/// A `minimum`/`maximum` for [`NumberSchema::min`] / [`NumberSchema::max`].
-///
-/// Integer bounds (any primitive integer type, up to `i128`/`u128`) are held
-/// exactly and compared exactly against every numeric value, with no rounding
-/// through `f64`. Float bounds (`f32`/`f64`) are compared exactly as floats.
+/// A `minimum`/`maximum` bound. Integer bounds are held and compared exactly
+/// against every numeric value, with no rounding through `f64`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NumberBound(pub(crate) BoundRepr);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BoundRepr {
-    /// Sign and magnitude; zero is always `neg: false`.
-    Int {
-        neg: bool,
-        mag: u128,
-    },
+    Int { neg: bool, mag: u128 },
     Float(f64),
 }
 
 impl NumberBound {
-    fn int(neg: bool, mag: u128) -> Self {
+    pub(crate) fn int(neg: bool, mag: u128) -> Self {
         NumberBound(BoundRepr::Int {
             neg: neg && mag != 0,
             mag,
         })
+    }
+
+    pub(crate) fn to_zerx(self) -> ZerxValue {
+        match self.0 {
+            BoundRepr::Int { neg, mag } => {
+                if neg {
+                    if mag == i128::MIN.unsigned_abs() {
+                        ZerxValue::I128(i128::MIN)
+                    } else {
+                        ZerxValue::I128(-(mag as i128))
+                    }
+                } else if mag <= i128::MAX as u128 {
+                    ZerxValue::I128(mag as i128)
+                } else {
+                    ZerxValue::U128(mag)
+                }
+            }
+            BoundRepr::Float(x) => ZerxValue::F64(x),
+        }
+    }
+
+    pub(crate) fn from_zerx(value: &ZerxValue) -> Option<Self> {
+        match *value {
+            ZerxValue::I64(n) => Some(NumberBound::int(n < 0, (n as i128).unsigned_abs())),
+            ZerxValue::U64(n) => Some(NumberBound::int(false, n as u128)),
+            ZerxValue::I128(n) => Some(NumberBound::int(n < 0, n.unsigned_abs())),
+            ZerxValue::U128(n) => Some(NumberBound::int(false, n)),
+            ZerxValue::F64(x) => Some(NumberBound(BoundRepr::Float(x))),
+            _ => None,
+        }
     }
 }
 
@@ -427,16 +407,12 @@ fn cmp_int((an, am): (bool, u128), (bn, bm): (bool, u128)) -> std::cmp::Ordering
     }
 }
 
-// Exact order of a float against an integer. A non-integral `f` lies strictly
-// between `floor(f)` and `floor(f) + 1`, so it is below an integer `b` exactly
-// when `floor(f)` is.
 fn cmp_float_int(f: f64, b: (bool, u128)) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering;
     if f.is_nan() {
         return None;
     }
     let fl = f.floor();
-    // 2^128: at or beyond it no u128 magnitude reaches the float.
     const TWO_128: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
     if fl >= TWO_128 {
         return Some(Ordering::Greater);
@@ -444,7 +420,6 @@ fn cmp_float_int(f: f64, b: (bool, u128)) -> Option<std::cmp::Ordering> {
     if fl <= -TWO_128 {
         return Some(Ordering::Less);
     }
-    // `fl` is integral and below 2^128 in magnitude, so the cast is exact.
     let mag = fl.abs() as u128;
     let ord = cmp_int((fl < 0.0 && mag != 0, mag), b);
     if f == fl {
@@ -456,7 +431,7 @@ fn cmp_float_int(f: f64, b: (bool, u128)) -> Option<std::cmp::Ordering> {
     }
 }
 
-fn value_int_form(value: &ZerxValue) -> Option<(bool, u128)> {
+pub(crate) fn value_int_form(value: &ZerxValue) -> Option<(bool, u128)> {
     let (neg, mag) = match *value {
         ZerxValue::I64(n) => (n < 0, (n as i128).unsigned_abs()),
         ZerxValue::U64(n) => (false, n as u128),
@@ -467,9 +442,7 @@ fn value_int_form(value: &ZerxValue) -> Option<(bool, u128)> {
     Some((neg && mag != 0, mag))
 }
 
-/// Exact order of a numeric value against a bound; `None` for a non-numeric
-/// value or a NaN bound.
-fn cmp_to_bound(value: &ZerxValue, bound: &BoundRepr) -> Option<std::cmp::Ordering> {
+pub(crate) fn cmp_to_bound(value: &ZerxValue, bound: &BoundRepr) -> Option<std::cmp::Ordering> {
     match (value_int_form(value), value, *bound) {
         (Some(v), _, BoundRepr::Int { neg, mag }) => Some(cmp_int(v, (neg, mag))),
         (Some(v), _, BoundRepr::Float(b)) => cmp_float_int(b, v).map(|o| o.reverse()),
@@ -479,10 +452,96 @@ fn cmp_to_bound(value: &ZerxValue, bound: &BoundRepr) -> Option<std::cmp::Orderi
     }
 }
 
-// The JSON number for a bound. Integers within the i64/u64 range export
-// exactly; beyond it (128-bit builder bounds) JSON cannot hold the value, so
-// the nearest float on the strict side is exported (`toward_larger` for a
-// minimum), keeping the export no wider than the runtime.
+/// Exact numeric comparison of two schema numeric values for export bound
+/// tightening. Returns None if either is not a finite number.
+pub(crate) fn compare_numeric(a: &ZerxValue, b: &ZerxValue) -> Option<std::cmp::Ordering> {
+    let bound = NumberBound::from_zerx(b)?;
+    if let ZerxValue::F64(x) = b {
+        if !x.is_finite() {
+            return None;
+        }
+    }
+    if let ZerxValue::F64(x) = a {
+        if !x.is_finite() {
+            return None;
+        }
+    }
+    cmp_to_bound(a, &bound.0)
+}
+
+pub(crate) struct MinValue(pub(crate) NumberBound);
+pub(crate) struct MaxValue(pub(crate) NumberBound);
+
+impl Validator for MinValue {
+    fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
+        if numeric_as_f64(value).is_some()
+            && !matches!(
+                cmp_to_bound(value, &self.0 .0),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+        {
+            return Err(ZerxError::new(
+                ErrorCode::NUMBER_TOO_SMALL,
+                format!("number is less than minimum {}", self.0),
+            ));
+        }
+        Ok(())
+    }
+
+    fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        if let Some(n) = bound_json(&self.0 .0, true) {
+            m.insert("minimum".to_owned(), serde_json::Value::Number(n));
+        }
+        m
+    }
+
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("minimum", self.0.to_zerx());
+        Some(ZerxValue::Object(m))
+    }
+
+    fn accepts_nothing(&self) -> bool {
+        matches!(self.0 .0, BoundRepr::Float(x) if x.is_nan() || x == f64::INFINITY)
+    }
+}
+
+impl Validator for MaxValue {
+    fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
+        if numeric_as_f64(value).is_some()
+            && !matches!(
+                cmp_to_bound(value, &self.0 .0),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
+        {
+            return Err(ZerxError::new(
+                ErrorCode::NUMBER_TOO_LARGE,
+                format!("number exceeds maximum {}", self.0),
+            ));
+        }
+        Ok(())
+    }
+
+    fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        if let Some(n) = bound_json(&self.0 .0, false) {
+            m.insert("maximum".to_owned(), serde_json::Value::Number(n));
+        }
+        m
+    }
+
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("maximum", self.0.to_zerx());
+        Some(ZerxValue::Object(m))
+    }
+
+    fn accepts_nothing(&self) -> bool {
+        matches!(self.0 .0, BoundRepr::Float(x) if x.is_nan() || x == f64::NEG_INFINITY)
+    }
+}
+
 fn bound_json(bound: &BoundRepr, toward_larger: bool) -> Option<serde_json::Number> {
     match *bound {
         BoundRepr::Float(x) => serde_json::Number::from_f64(x),
@@ -491,7 +550,6 @@ fn bound_json(bound: &BoundRepr, toward_larger: bool) -> Option<serde_json::Numb
             Err(_) => strict_float(false, mag, toward_larger),
         },
         BoundRepr::Int { neg: true, mag } if mag <= i64::MIN.unsigned_abs() as u128 => {
-            // `mag` is at most 2^63, so the negation fits an i64.
             Some(((-(mag as i128)) as i64).into())
         }
         BoundRepr::Int { neg: true, mag } => strict_float(true, mag, toward_larger),
@@ -514,754 +572,9 @@ fn strict_float(neg: bool, mag: u128, toward_larger: bool) -> Option<serde_json:
     serde_json::Number::from_f64(f)
 }
 
-pub(crate) struct MinValue(pub(crate) NumberBound);
-pub(crate) struct MaxValue(pub(crate) NumberBound);
-pub(crate) struct IntValidator;
-
-// Number values are finite, so a NaN bound, a `+∞` minimum or a `-∞` maximum
-// accepts nothing, and `-∞`/`+∞` on the open side forbids nothing. JSON holds
-// no non-finite number: export emits `false` or omits the keyword.
-impl Validator for MinValue {
-    fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
-        if numeric_as_f64(value).is_some() {
-            // A NaN bound compares as unordered and is rejected too.
-            if !matches!(
-                cmp_to_bound(value, &self.0 .0),
-                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-            ) {
-                return Err(ZerxError::new(
-                    ErrorCode::NUMBER_TOO_SMALL,
-                    format!("number is less than minimum {}", self.0),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
-        let mut m = serde_json::Map::new();
-        if let Some(n) = bound_json(&self.0 .0, true) {
-            m.insert("minimum".to_owned(), serde_json::Value::Number(n));
-        }
-        m
-    }
-
-    fn accepts_nothing(&self) -> bool {
-        matches!(self.0 .0, BoundRepr::Float(x) if x.is_nan() || x == f64::INFINITY)
-    }
-}
-
-impl Validator for MaxValue {
-    fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
-        if numeric_as_f64(value).is_some() {
-            // A NaN bound compares as unordered and is rejected too.
-            if !matches!(
-                cmp_to_bound(value, &self.0 .0),
-                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-            ) {
-                return Err(ZerxError::new(
-                    ErrorCode::NUMBER_TOO_LARGE,
-                    format!("number exceeds maximum {}", self.0),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
-        let mut m = serde_json::Map::new();
-        if let Some(n) = bound_json(&self.0 .0, false) {
-            m.insert("maximum".to_owned(), serde_json::Value::Number(n));
-        }
-        m
-    }
-
-    fn accepts_nothing(&self) -> bool {
-        matches!(self.0 .0, BoundRepr::Float(x) if x.is_nan() || x == f64::NEG_INFINITY)
-    }
-}
-
-impl Validator for IntValidator {
-    fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
-        match value {
-            ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_) => {
-                Ok(())
-            }
-            ZerxValue::F64(n) => {
-                if n.fract() == 0.0 {
-                    Ok(())
-                } else {
-                    Err(ZerxError::new(
-                        ErrorCode::NOT_INTEGER,
-                        "number is not an integer",
-                    ))
-                }
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
-        let mut m = serde_json::Map::new();
-        m.insert(
-            "type".to_owned(),
-            serde_json::Value::String("integer".to_owned()),
-        );
-        m
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Builder newtypes
-// ---------------------------------------------------------------------------
-
-/// Builder for `string` schemas. Inherent methods add string-specific validators.
-#[derive(Clone)]
-pub struct StringSchema(Schema);
-
-/// Builder for `number` schemas. Inherent methods add number-specific validators.
-#[derive(Clone)]
-pub struct NumberSchema(Schema);
-
-/// Builder for `boolean` schemas.
-///
-/// ```compile_fail
-/// use zerx::boolean;
-/// let _ = boolean().min(3);   // ERROR: no method `min` on BooleanSchema
-/// ```
-#[derive(Clone)]
-pub struct BooleanSchema(Schema);
-
-/// Builder for `enumerate` schemas.
-#[derive(Clone)]
-pub struct EnumSchema(Schema);
-
-/// Builder for `null` schemas.
-#[derive(Clone)]
-pub struct NullSchema(Schema);
-
-// BuilderInner impls (grants blanket Modify)
-
-impl BuilderInner for StringSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-
-impl BuilderInner for NumberSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-
-impl BuilderInner for BooleanSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-
-impl BuilderInner for EnumSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-
-impl BuilderInner for NullSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-
-// From<Builder> for Schema
-
-impl From<StringSchema> for Schema {
-    fn from(b: StringSchema) -> Schema {
-        b.0
-    }
-}
-
-impl From<NumberSchema> for Schema {
-    fn from(b: NumberSchema) -> Schema {
-        b.0
-    }
-}
-
-impl From<BooleanSchema> for Schema {
-    fn from(b: BooleanSchema) -> Schema {
-        b.0
-    }
-}
-
-impl From<EnumSchema> for Schema {
-    fn from(b: EnumSchema) -> Schema {
-        b.0
-    }
-}
-
-impl From<NullSchema> for Schema {
-    fn from(b: NullSchema) -> Schema {
-        b.0
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Inherent methods
-// ---------------------------------------------------------------------------
-
-impl StringSchema {
-    pub fn min(mut self, n: usize) -> Self {
-        self.0.validators.push(Rc::new(MinLength(n)));
-        self
-    }
-
-    pub fn max(mut self, n: usize) -> Self {
-        self.0.validators.push(Rc::new(MaxLength(n)));
-        self
-    }
-
-    pub fn regex(mut self, pattern: impl Into<String>) -> Self {
-        self.0.validators.push(Rc::new(Pattern::new(pattern)));
-        self
-    }
-
-    pub fn pattern(self, p: impl Into<String>) -> Self {
-        self.regex(p)
-    }
-
-    pub fn email(mut self) -> Self {
-        self.0.validators.push(Rc::new(Email));
-        self
-    }
-
-    pub fn uuid(mut self) -> Self {
-        self.0.validators.push(Rc::new(Uuid));
-        self
-    }
-
-    pub fn multiline(mut self, lines: u32) -> Self {
-        self.0
-            .modifiers
-            .meta
-            .insert("x-ui-multiline", ZerxValue::U64(lines as u64));
-        self
-    }
-}
-
-impl NumberSchema {
-    /// Lower bound, compared exactly as an `f64`. For an integer bound beyond
-    /// 2^53 use [`NumberSchema::min_bound`], which holds integers exactly.
-    pub fn min(self, n: impl Into<f64>) -> Self {
-        self.min_bound(n.into())
-    }
-
-    /// Lower bound given as a [`NumberBound`]: integer bounds of any primitive
-    /// integer type are held and compared exactly.
-    pub fn min_bound(mut self, n: impl Into<NumberBound>) -> Self {
-        self.0.validators.push(Rc::new(MinValue(n.into())));
-        self
-    }
-
-    /// Upper bound, compared exactly as an `f64`. For an integer bound beyond
-    /// 2^53 use [`NumberSchema::max_bound`], which holds integers exactly.
-    pub fn max(self, n: impl Into<f64>) -> Self {
-        self.max_bound(n.into())
-    }
-
-    /// Upper bound given as a [`NumberBound`]: integer bounds of any primitive
-    /// integer type are held and compared exactly.
-    pub fn max_bound(mut self, n: impl Into<NumberBound>) -> Self {
-        self.0.validators.push(Rc::new(MaxValue(n.into())));
-        self
-    }
-
-    pub fn int(mut self) -> Self {
-        self.0.validators.push(Rc::new(IntValidator));
-        self
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Complex-type error-code catalogue
-// ---------------------------------------------------------------------------
-
-impl ErrorCode {
-    pub const UNKNOWN_PROPERTY: ErrorCode = ErrorCode::new("unknown_property");
-    pub const ARRAY_TOO_SHORT: ErrorCode = ErrorCode::new("array_too_short");
-    pub const ARRAY_TOO_LONG: ErrorCode = ErrorCode::new("array_too_long");
-    pub const ARRAY_NOT_UNIQUE: ErrorCode = ErrorCode::new("array_not_unique");
-    pub const TUPLE_LENGTH_MISMATCH: ErrorCode = ErrorCode::new("tuple_length_mismatch");
-    pub const INVALID_LITERAL: ErrorCode = ErrorCode::new("invalid_literal");
-    pub const INVALID_DISCRIMINANT: ErrorCode = ErrorCode::new("invalid_discriminant");
-    pub const INVALID_DISCRIMINATED_UNION: ErrorCode =
-        ErrorCode::new("invalid_discriminated_union");
-    pub const ONE_OF_AMBIGUOUS: ErrorCode = ErrorCode::new("one_of_ambiguous");
-}
-
-// ---------------------------------------------------------------------------
-// Supporting types
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, PartialEq)]
-pub(crate) enum ObjectMode {
-    Strict,
-    Passthrough,
-    Strip,
-}
-
-#[derive(Clone)]
-pub(crate) struct ObjectBody {
-    pub(crate) shape: Vec<(String, Schema)>,
-    pub(crate) mode: ObjectMode,
-    pub(crate) all_optional: bool,
-    pub(crate) prestrip_keys: Vec<String>,
-    pub(crate) prestrip_read_only: bool,
-    pub(crate) prestrip_write_only: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum DiscriminantKey {
-    Bool(bool),
-    Int(i128),
-    Str(String),
-}
-
-#[derive(Clone)]
-pub(crate) enum DiscriminatorState {
-    Ok {
-        map: std::collections::HashMap<DiscriminantKey, usize>,
-        allowed: Vec<String>,
-    },
-    Invalid(String),
-}
-
-#[derive(Clone)]
-pub(crate) struct DiscriminatedUnionBody {
-    pub(crate) key: String,
-    pub(crate) variants: Vec<Schema>,
-    pub(crate) state: DiscriminatorState,
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn discriminant_key(value: &ZerxValue) -> Option<DiscriminantKey> {
-    match value {
-        ZerxValue::Bool(b) => Some(DiscriminantKey::Bool(*b)),
-        ZerxValue::String(s) => Some(DiscriminantKey::Str(s.clone())),
-        ZerxValue::I64(n) => Some(DiscriminantKey::Int(*n as i128)),
-        ZerxValue::U64(n) => Some(DiscriminantKey::Int(i128::from(*n))),
-        ZerxValue::I128(n) => Some(DiscriminantKey::Int(*n)),
-        ZerxValue::U128(n) => i128::try_from(*n).ok().map(DiscriminantKey::Int),
-        _ => None,
-    }
-}
-
-// JSON Schema literal equality is the shared semantic value equality, so
-// literal, const, enum and uniqueness consumers cannot diverge.
-pub(crate) fn literal_eq(value: &ZerxValue, constant: &ZerxValue) -> bool {
-    crate::value::value_eq(value, constant)
-}
-
-// Uniqueness buckets reuse the shared value hash; collisions are always
-// resolved by `literal_eq` (semantic equality), never by hash alone.
-fn unique_hash(value: &ZerxValue, state: &std::collections::hash_map::RandomState) -> u64 {
-    let mut h = state.build_hasher();
-    crate::value::hash_value_bounded(value, 0, &mut h);
-    h.finish()
-}
-
-/// The first duplicate pair `(i, j)`, `i < j`: `j` is the smallest index with
-/// an earlier equal element and `i` the smallest earlier index equal to it.
-pub(crate) fn first_duplicate(items: &[ZerxValue]) -> Option<(usize, usize)> {
-    let state = std::collections::hash_map::RandomState::new();
-    first_duplicate_with(items, |item| unique_hash(item, &state))
-}
-
-// Bucket hashing is only a filter: every candidate in a bucket is checked with
-// semantic equality, so a forced hash collision never invents or hides a
-// duplicate. The hash function is injectable for that collision path.
-fn first_duplicate_with<F: Fn(&ZerxValue) -> u64>(
-    items: &[ZerxValue],
-    hash: F,
-) -> Option<(usize, usize)> {
-    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (j, item) in items.iter().enumerate() {
-        let bucket = buckets.entry(hash(item)).or_default();
-        for &i in bucket.iter() {
-            if literal_eq(&items[i], item) {
-                return Some((i, j));
-            }
-        }
-        bucket.push(j);
-    }
-    None
-}
-
-fn literal_descriptor(value: &ZerxValue) -> String {
-    match value {
-        ZerxValue::Bool(b) => b.to_string(),
-        ZerxValue::String(s) => format!("\"{}\"", s),
-        ZerxValue::I64(n) => n.to_string(),
-        ZerxValue::U64(n) => n.to_string(),
-        ZerxValue::I128(n) => n.to_string(),
-        ZerxValue::U128(n) => n.to_string(),
-        ZerxValue::F64(n) => n.to_string(),
-        _ => type_tag(value).to_string(),
-    }
-}
-
-fn prefix_path(mut e: ZerxError, segment: impl Into<String>) -> ZerxError {
-    e.path.insert(0, segment.into());
-    e
-}
-
-// ---------------------------------------------------------------------------
-// Complex-type type-check delegates
-// ---------------------------------------------------------------------------
-
-pub(crate) fn check_object(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::Object(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected object")
-            .expected("object")
-            .received(type_tag(value))),
-    }
-}
-
-pub(crate) fn check_array(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::Array(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected array")
-            .expected("array")
-            .received(type_tag(value))),
-    }
-}
-
-pub(crate) fn check_record(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::Object(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected object")
-            .expected("object")
-            .received(type_tag(value))),
-    }
-}
-
-pub(crate) fn check_tuple(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::Array(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected array")
-            .expected("array")
-            .received(type_tag(value))),
-    }
-}
-
-pub(crate) fn check_union() -> Result<(), ZerxError> {
-    Ok(())
-}
-
-pub(crate) fn check_discriminated_union(
-    value: &ZerxValue,
-    body: &DiscriminatedUnionBody,
-) -> Result<(), ZerxError> {
-    if let DiscriminatorState::Invalid(msg) = &body.state {
-        return Err(ZerxError::new(
-            ErrorCode::INVALID_DISCRIMINATED_UNION,
-            msg.clone(),
-        ));
-    }
-    match value {
-        ZerxValue::Object(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected object")
-            .expected("object")
-            .received(type_tag(value))),
-    }
-}
-
-pub(crate) fn check_literal(value: &ZerxValue, constant: &ZerxValue) -> Result<(), ZerxError> {
-    if literal_eq(value, constant) {
-        Ok(())
-    } else {
-        Err(ZerxError::new(
-            ErrorCode::INVALID_LITERAL,
-            "value does not match literal constant",
-        )
-        .expected(literal_descriptor(constant))
-        .received(type_tag(value)))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Complex-type structural parse delegates
-// ---------------------------------------------------------------------------
-
-pub(crate) fn effective_prestrip(body: &ObjectBody) -> Vec<String> {
-    let mut keys = body.prestrip_keys.clone();
-    if body.prestrip_read_only {
-        for (k, fs) in &body.shape {
-            if fs.modifiers.read_only {
-                keys.push(k.clone());
-            }
-        }
-    }
-    if body.prestrip_write_only {
-        for (k, fs) in &body.shape {
-            if fs.modifiers.write_only {
-                keys.push(k.clone());
-            }
-        }
-    }
-    keys
-}
-
-pub(crate) fn parse_object(
-    body: &ObjectBody,
-    value: &ZerxValue,
-    ctx: &mut crate::schema::ParseContext,
-) -> Result<ZerxValue, ZerxError> {
-    let input = match value.as_object() {
-        Some(m) => m,
-        None => return Ok(value.clone()),
-    };
-
-    let strip = effective_prestrip(body);
-    let is_stripped = |key: &str| strip.iter().any(|k| k == key);
-
-    if body.mode == ObjectMode::Strict {
-        for (key, val) in input.iter() {
-            if is_stripped(key) {
-                continue;
-            }
-            if !body.shape.iter().any(|(k, _)| k == key) {
-                return Err(prefix_path(
-                    ZerxError::new(
-                        ErrorCode::UNKNOWN_PROPERTY,
-                        format!("unknown property '{key}'"),
-                    )
-                    .expected("property not in schema")
-                    .received(type_tag(val)),
-                    key.to_owned(),
-                ));
-            }
-        }
-    }
-
-    let mut output = crate::Map::new();
-
-    for (key, field_schema) in &body.shape {
-        let raw = if is_stripped(key) {
-            None
-        } else {
-            input.get(key)
-        };
-        match field_schema.parse_field(raw, ctx) {
-            Ok(Some(v)) => output.insert(key.clone(), v),
-            Ok(None) => {}
-            Err(e) => {
-                if body.all_optional && raw.is_none() && e.code == ErrorCode::REQUIRED {
-                    // partial: missing required field is treated as optional → omit
-                } else {
-                    return Err(prefix_path(e, key.clone()));
-                }
-            }
-        }
-    }
-
-    if body.mode == ObjectMode::Passthrough {
-        for (key, val) in input.iter() {
-            if is_stripped(key) {
-                continue;
-            }
-            if !body.shape.iter().any(|(k, _)| k == key) {
-                output.insert(key.to_owned(), val.clone());
-            }
-        }
-    }
-
-    Ok(ZerxValue::Object(output))
-}
-
-pub(crate) fn parse_array(
-    item: &Schema,
-    value: &ZerxValue,
-    ctx: &mut crate::schema::ParseContext,
-) -> Result<ZerxValue, ZerxError> {
-    let arr = match value.as_array() {
-        Some(a) => a,
-        None => return Ok(value.clone()),
-    };
-
-    let mut out = Vec::with_capacity(arr.len());
-    for (index, elem) in arr.iter().enumerate() {
-        match item.parse_present(elem, ctx) {
-            Ok(v) => out.push(v),
-            Err(e) => return Err(prefix_path(e, index.to_string())),
-        }
-    }
-    Ok(ZerxValue::Array(out))
-}
-
-pub(crate) fn parse_record(
-    value_schema: &Schema,
-    value: &ZerxValue,
-    ctx: &mut crate::schema::ParseContext,
-) -> Result<ZerxValue, ZerxError> {
-    let input = match value.as_object() {
-        Some(m) => m,
-        None => return Ok(value.clone()),
-    };
-
-    let mut output = crate::Map::new();
-    for (key, val) in input.iter() {
-        match value_schema.parse_present(val, ctx) {
-            Ok(v) => output.insert(key.to_owned(), v),
-            Err(e) => return Err(prefix_path(e, key.to_owned())),
-        }
-    }
-    Ok(ZerxValue::Object(output))
-}
-
-pub(crate) fn parse_tuple(
-    items: &[Schema],
-    value: &ZerxValue,
-    ctx: &mut crate::schema::ParseContext,
-) -> Result<ZerxValue, ZerxError> {
-    let arr = match value.as_array() {
-        Some(a) => a,
-        None => return Ok(value.clone()),
-    };
-
-    if arr.len() != items.len() {
-        return Err(ZerxError::new(
-            ErrorCode::TUPLE_LENGTH_MISMATCH,
-            format!(
-                "expected array of length {}, got {}",
-                items.len(),
-                arr.len()
-            ),
-        )
-        .expected(format!("array of length {}", items.len()))
-        .received(format!("array of length {}", arr.len())));
-    }
-
-    let mut out = Vec::with_capacity(items.len());
-    for (i, (schema, elem)) in items.iter().zip(arr.iter()).enumerate() {
-        match schema.parse_present(elem, ctx) {
-            Ok(v) => out.push(v),
-            Err(e) => return Err(prefix_path(e, i.to_string())),
-        }
-    }
-    Ok(ZerxValue::Array(out))
-}
-
-pub(crate) fn parse_union(
-    variants: &[Schema],
-    value: &ZerxValue,
-    ctx: &mut crate::schema::ParseContext,
-) -> Result<ZerxValue, ZerxError> {
-    let mut inner_errors = Vec::with_capacity(variants.len());
-    for variant in variants {
-        match variant.parse_present(value, ctx) {
-            Ok(v) => return Ok(v),
-            Err(e) => inner_errors.push(e),
-        }
-    }
-    Err(ZerxError::union(Vec::new(), inner_errors))
-}
-
-pub(crate) fn one_of_ambiguous_error(matched: usize) -> ZerxError {
-    ZerxError::new(
-        ErrorCode::ONE_OF_AMBIGUOUS,
-        format!("value matched {matched} oneOf variants; exactly one is required"),
-    )
-    .expected("exactly one oneOf variant")
-}
-
-pub(crate) fn parse_one_of(
-    variants: &[Schema],
-    value: &ZerxValue,
-    ctx: &mut crate::schema::ParseContext,
-) -> Result<ZerxValue, ZerxError> {
-    let mut successes: Vec<ZerxValue> = Vec::with_capacity(variants.len());
-    let mut inner_errors = Vec::with_capacity(variants.len());
-    for variant in variants {
-        match variant.parse_present(value, ctx) {
-            Ok(v) => successes.push(v),
-            Err(e) => inner_errors.push(e),
-        }
-    }
-    match successes.len() {
-        1 => Ok(successes.pop().expect("one success collected")),
-        0 => Err(ZerxError::union(Vec::new(), inner_errors)),
-        n => Err(one_of_ambiguous_error(n)),
-    }
-}
-
-pub(crate) fn parse_discriminated_union(
-    body: &DiscriminatedUnionBody,
-    value: &ZerxValue,
-    ctx: &mut crate::schema::ParseContext,
-) -> Result<ZerxValue, ZerxError> {
-    let (map, allowed) = match &body.state {
-        DiscriminatorState::Ok { map, allowed } => (map, allowed),
-        DiscriminatorState::Invalid(msg) => {
-            return Err(ZerxError::new(
-                ErrorCode::INVALID_DISCRIMINATED_UNION,
-                msg.clone(),
-            ));
-        }
-    };
-
-    let input = match value.as_object() {
-        Some(m) => m,
-        None => return Ok(value.clone()),
-    };
-
-    let disc_value = match input.get(&body.key) {
-        Some(v) => v,
-        None => {
-            return Err(ZerxError::new(
-                ErrorCode::INVALID_DISCRIMINANT,
-                format!("discriminator field '{}' is missing", body.key),
-            )
-            .expected(allowed.join(", ")));
-        }
-    };
-
-    let disc_key = discriminant_key(disc_value);
-    let disc_key = match disc_key {
-        Some(k) => k,
-        None => {
-            return Err(ZerxError::new(
-                ErrorCode::INVALID_DISCRIMINANT,
-                format!("discriminator field '{}' has a non-keyable value", body.key),
-            )
-            .expected(allowed.join(", "))
-            .received(type_tag(disc_value)));
-        }
-    };
-
-    let index = match map.get(&disc_key) {
-        Some(&i) => i,
-        None => {
-            return Err(ZerxError::new(
-                ErrorCode::INVALID_DISCRIMINANT,
-                format!("no variant matched discriminator '{}'", body.key),
-            )
-            .expected(allowed.join(", "))
-            .received(type_tag(disc_value)));
-        }
-    };
-
-    body.variants[index].parse_present(value, ctx)
-}
-
-// ---------------------------------------------------------------------------
-// Array-length validators
-// ---------------------------------------------------------------------------
-
 pub(crate) struct ArrayMinLength(pub usize);
 pub(crate) struct ArrayMaxLength(pub usize);
+pub(crate) struct UniqueItems;
 
 impl Validator for ArrayMinLength {
     fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
@@ -1278,11 +591,14 @@ impl Validator for ArrayMinLength {
 
     fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
-        m.insert(
-            "minItems".to_owned(),
-            serde_json::Value::Number(self.0.into()),
-        );
+        m.insert("minItems".to_owned(), serde_json::Value::from(self.0));
         m
+    }
+
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("minItems", ZerxValue::U64(self.0 as u64));
+        Some(ZerxValue::Object(m))
     }
 }
 
@@ -1301,15 +617,16 @@ impl Validator for ArrayMaxLength {
 
     fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
-        m.insert(
-            "maxItems".to_owned(),
-            serde_json::Value::Number(self.0.into()),
-        );
+        m.insert("maxItems".to_owned(), serde_json::Value::from(self.0));
         m
     }
-}
 
-pub(crate) struct UniqueItems;
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("maxItems", ZerxValue::U64(self.0 as u64));
+        Some(ZerxValue::Object(m))
+    }
+}
 
 impl Validator for UniqueItems {
     fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
@@ -1332,127 +649,231 @@ impl Validator for UniqueItems {
         m.insert("uniqueItems".to_owned(), serde_json::Value::Bool(true));
         m
     }
+
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("uniqueItems", ZerxValue::Bool(true));
+        Some(ZerxValue::Object(m))
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Complex-type builder newtypes
+// Builder newtypes and conversions
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+pub struct AnySchema(Schema);
+#[derive(Clone)]
+pub struct StringSchema(Schema);
+#[derive(Clone)]
+pub struct NumberSchema(Schema);
+/// Builder for `boolean` schemas.
+///
+/// ```compile_fail
+/// use zerx::boolean;
+/// let _ = boolean().min(3);   // ERROR: no method `min` on BooleanSchema
+/// ```
+#[derive(Clone)]
+pub struct BooleanSchema(Schema);
+#[derive(Clone)]
+pub struct EnumSchema(Schema);
+#[derive(Clone)]
+pub struct NullSchema(Schema);
 #[derive(Clone)]
 pub struct ObjectSchema(Schema);
-
 #[derive(Clone)]
 pub struct ArraySchema(Schema);
-
 #[derive(Clone)]
 pub struct RecordSchema(Schema);
-
 #[derive(Clone)]
 pub struct TupleSchema(Schema);
-
 #[derive(Clone)]
 pub struct UnionSchema(Schema);
-
 #[derive(Clone)]
 pub struct DiscriminatedUnionSchema(Schema);
-
 #[derive(Clone)]
 pub struct LiteralSchema(Schema);
+/// Builder for `buffer` schemas. Accepts only `ZerxValue::Bytes` (no coercion).
+///
+/// ```compile_fail
+/// use zerx::buffer;
+/// let _ = buffer().min(3);   // ERROR: no method `min` on BufferSchema
+/// ```
+#[derive(Clone)]
+pub struct BufferSchema(Schema);
+/// Builder for `uri` schemas. Validates the RFC 3986 scheme/path structure.
+///
+/// ```compile_fail
+/// use zerx::uri;
+/// let _ = uri().min(3);   // ERROR: no method `min` on UriSchema
+/// ```
+#[derive(Clone)]
+pub struct UriSchema(Schema);
+/// Builder for `url` schemas. Validates HTTP/HTTPS URL structure.
+///
+/// ```compile_fail
+/// use zerx::url;
+/// let _ = url().min(3);   // ERROR: no method `min` on UrlSchema
+/// ```
+#[derive(Clone)]
+pub struct UrlSchema(Schema);
+/// Builder for `json` schemas. Accepts any serde-bridgeable value; identity parse.
+///
+/// ```compile_fail
+/// use zerx::json;
+/// let _ = json().min(3);   // ERROR: no method `min` on JsonSchema
+/// ```
+#[derive(Clone)]
+pub struct JsonSchema(Schema);
+/// Builder for `jsonschema` schemas. Accepts only `ZerxValue::Object`; any other
+/// variant fails with `TYPE_MISMATCH` (`expected` = `object`). Identity parse.
+///
+/// ```compile_fail
+/// use zerx::jsonschema;
+/// let _ = jsonschema().min(3);   // ERROR: no method `min` on JsonschemaSchema
+/// ```
+#[derive(Clone)]
+pub struct JsonschemaSchema(Schema);
 
-impl BuilderInner for ObjectSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
+macro_rules! builder_impls {
+    ($($ty:ident),* $(,)?) => {$(
+        impl BuilderInner for $ty {
+            fn schema_mut(&mut self) -> &mut Schema { &mut self.0 }
+        }
+        impl From<$ty> for Schema {
+            fn from(b: $ty) -> Schema { b.0 }
+        }
+    )*};
 }
-impl BuilderInner for ArraySchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for RecordSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for TupleSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for UnionSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for DiscriminatedUnionSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for LiteralSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-
-impl From<ObjectSchema> for Schema {
-    fn from(b: ObjectSchema) -> Schema {
-        b.0
-    }
-}
-impl From<ArraySchema> for Schema {
-    fn from(b: ArraySchema) -> Schema {
-        b.0
-    }
-}
-impl From<RecordSchema> for Schema {
-    fn from(b: RecordSchema) -> Schema {
-        b.0
-    }
-}
-impl From<TupleSchema> for Schema {
-    fn from(b: TupleSchema) -> Schema {
-        b.0
-    }
-}
-impl From<UnionSchema> for Schema {
-    fn from(b: UnionSchema) -> Schema {
-        b.0
-    }
-}
-impl From<DiscriminatedUnionSchema> for Schema {
-    fn from(b: DiscriminatedUnionSchema) -> Schema {
-        b.0
-    }
-}
-impl From<LiteralSchema> for Schema {
-    fn from(b: LiteralSchema) -> Schema {
-        b.0
-    }
-}
+builder_impls!(
+    AnySchema,
+    StringSchema,
+    NumberSchema,
+    BooleanSchema,
+    EnumSchema,
+    NullSchema,
+    ObjectSchema,
+    ArraySchema,
+    RecordSchema,
+    TupleSchema,
+    UnionSchema,
+    DiscriminatedUnionSchema,
+    LiteralSchema,
+    BufferSchema,
+    UriSchema,
+    UrlSchema,
+    JsonSchema,
+    JsonschemaSchema,
+);
 
 // ---------------------------------------------------------------------------
-// Complex-type inherent methods
+// Inherent methods
 // ---------------------------------------------------------------------------
+
+impl StringSchema {
+    pub fn min(mut self, n: usize) -> Self {
+        self.0.validators.push(Arc::new(MinLength(n)));
+        self
+    }
+
+    pub fn max(mut self, n: usize) -> Self {
+        self.0.validators.push(Arc::new(MaxLength(n)));
+        self
+    }
+
+    pub fn regex(mut self, pattern: impl Into<String>) -> Self {
+        self.0.validators.push(Arc::new(Pattern::new(pattern)));
+        self
+    }
+
+    pub fn pattern(self, p: impl Into<String>) -> Self {
+        self.regex(p)
+    }
+
+    pub fn email(mut self) -> Self {
+        self.0.validators.push(Arc::new(Email));
+        self
+    }
+
+    pub fn uuid(mut self) -> Self {
+        self.0.validators.push(Arc::new(Uuid));
+        self
+    }
+
+    pub fn multiline(mut self, lines: u32) -> Self {
+        self.0
+            .modifiers
+            .meta
+            .insert("x-ui-multiline", ZerxValue::U64(lines as u64));
+        self
+    }
+}
+
+impl NumberSchema {
+    pub fn min(self, n: impl Into<f64>) -> Self {
+        self.min_bound(n.into())
+    }
+
+    pub fn min_bound(mut self, n: impl Into<NumberBound>) -> Self {
+        self.0.validators.push(Arc::new(MinValue(n.into())));
+        self
+    }
+
+    pub fn max(self, n: impl Into<f64>) -> Self {
+        self.max_bound(n.into())
+    }
+
+    pub fn max_bound(mut self, n: impl Into<NumberBound>) -> Self {
+        self.0.validators.push(Arc::new(MaxValue(n.into())));
+        self
+    }
+
+    /// Select the integer value class: integer variants only. Integral `f64`
+    /// values are a different value class and do not satisfy it.
+    pub fn int(mut self) -> Self {
+        if let SchemaKind::Number { integer } = &mut self.0.kind {
+            *integer = true;
+        }
+        self
+    }
+}
 
 impl ObjectSchema {
+    /// Closed extras without parse-time stripping: check and parse both reject
+    /// unknown keys.
     pub fn strict(mut self) -> Self {
         if let SchemaKind::Object(ref mut body) = self.0.kind {
-            body.mode = ObjectMode::Strict;
+            body.extras = Extras::Closed;
+            body.strip = false;
         }
         self
     }
 
+    /// Open extras; any extra value is retained and checked within the
+    /// vocabulary domain.
     pub fn passthrough(mut self) -> Self {
         if let SchemaKind::Object(ref mut body) = self.0.kind {
-            body.mode = ObjectMode::Passthrough;
+            body.extras = Extras::Open;
+            body.strip = false;
         }
         self
     }
 
+    /// Closed extras with parse-time stripping. Check still rejects unknown
+    /// keys because it never observes the parse-time choice.
     pub fn strip(mut self) -> Self {
         if let SchemaKind::Object(ref mut body) = self.0.kind {
-            body.mode = ObjectMode::Strip;
+            body.extras = Extras::Closed;
+            body.strip = true;
+        }
+        self
+    }
+
+    /// Validate and retain extra properties against the supplied schema.
+    pub fn additional_properties(mut self, schema: impl Into<Schema>) -> Self {
+        if let SchemaKind::Object(ref mut body) = self.0.kind {
+            body.extras = Extras::Schema(Box::new(schema.into()));
+            body.strip = false;
         }
         self
     }
@@ -1539,33 +960,81 @@ impl ObjectSchema {
 
 impl ArraySchema {
     pub fn min(mut self, n: usize) -> Self {
-        self.0.validators.push(Rc::new(ArrayMinLength(n)));
+        self.0.validators.push(Arc::new(ArrayMinLength(n)));
         self
     }
 
     pub fn max(mut self, n: usize) -> Self {
-        self.0.validators.push(Rc::new(ArrayMaxLength(n)));
+        self.0.validators.push(Arc::new(ArrayMaxLength(n)));
         self
     }
 
-    /// Require every pair of items to differ under JSON Schema value equality:
-    /// numbers by exact value, objects by key set and per-key value in any key
-    /// order, arrays element-wise, other scalars variant-strict. `Bytes` compare
-    /// byte-wise and only to `Bytes` — a zerx extension, since JSON Schema has
-    /// no bytes.
-    ///
-    /// The check runs on the *input* instance in the validators step, before
-    /// element defaults, object `strip`/`passthrough` handling, nested parsing
-    /// and refinement, so later transforms do not affect it.
     pub fn unique_items(mut self) -> Self {
-        self.0.validators.push(Rc::new(UniqueItems));
+        self.0.validators.push(Arc::new(UniqueItems));
+        self
+    }
+
+    pub fn prefix_items<I: IntoIterator<Item = Schema>>(mut self, prefix: I) -> Self {
+        if let SchemaKind::Array(ref mut body) = self.0.kind {
+            body.prefix = prefix.into_iter().collect();
+        }
+        self
+    }
+
+    pub fn closed_items(mut self) -> Self {
+        if let SchemaKind::Array(ref mut body) = self.0.kind {
+            body.rest = ArrayRest::Closed;
+        }
+        self
+    }
+
+    pub fn open_items(mut self) -> Self {
+        if let SchemaKind::Array(ref mut body) = self.0.kind {
+            body.rest = ArrayRest::Open;
+        }
+        self
+    }
+}
+
+impl TupleSchema {
+    pub fn unique_items(mut self) -> Self {
+        self.0.validators.push(Arc::new(UniqueItems));
         self
     }
 }
 
 // ---------------------------------------------------------------------------
-// Complex-type constructors
+// Constructors
 // ---------------------------------------------------------------------------
+
+pub fn any() -> AnySchema {
+    AnySchema(Schema::new(SchemaKind::Any))
+}
+
+pub fn string() -> StringSchema {
+    StringSchema(Schema::new(SchemaKind::String))
+}
+
+pub fn number() -> NumberSchema {
+    NumberSchema(Schema::new(SchemaKind::Number { integer: false }))
+}
+
+pub fn boolean() -> BooleanSchema {
+    BooleanSchema(Schema::new(SchemaKind::Boolean))
+}
+
+pub fn enumerate<I, S>(values: I) -> EnumSchema
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let set: Vec<String> = values.into_iter().map(Into::into).collect();
+    EnumSchema(Schema::new(SchemaKind::Enum(set)))
+}
+
+pub fn null() -> NullSchema {
+    NullSchema(Schema::new(SchemaKind::Null))
+}
 
 pub fn object<I, K>(fields: I) -> ObjectSchema
 where
@@ -1582,7 +1051,8 @@ where
     }
     let body = ObjectBody {
         shape,
-        mode: ObjectMode::Strict,
+        extras: Extras::Closed,
+        strip: false,
         all_optional: false,
         prestrip_keys: Vec::new(),
         prestrip_read_only: false,
@@ -1592,7 +1062,24 @@ where
 }
 
 pub fn array(item: impl Into<Schema>) -> ArraySchema {
-    ArraySchema(Schema::new(SchemaKind::Array(Box::new(item.into()))))
+    ArraySchema(Schema::new(SchemaKind::Array(ArrayBody {
+        prefix: Vec::new(),
+        rest: ArrayRest::Schema(Box::new(item.into())),
+    })))
+}
+
+pub(crate) fn array_closed() -> ArraySchema {
+    ArraySchema(Schema::new(SchemaKind::Array(ArrayBody {
+        prefix: Vec::new(),
+        rest: ArrayRest::Closed,
+    })))
+}
+
+pub(crate) fn array_open() -> ArraySchema {
+    ArraySchema(Schema::new(SchemaKind::Array(ArrayBody {
+        prefix: Vec::new(),
+        rest: ArrayRest::Open,
+    })))
 }
 
 pub fn record(value: impl Into<Schema>) -> RecordSchema {
@@ -1615,8 +1102,6 @@ where
     )))
 }
 
-/// Crate-internal exactly-one union. Built only by JSON Schema import; there is
-/// deliberately no public builder, so the kind cannot be constructed by callers.
 pub(crate) fn one_of<I>(variants: I) -> Schema
 where
     I: IntoIterator<Item = Schema>,
@@ -1632,15 +1117,16 @@ where
     let key: String = key.into();
     let variants: Vec<Schema> = variants.into_iter().collect();
     let state = build_discriminator_state(&key, &variants);
-    let body = DiscriminatedUnionBody {
-        key,
-        variants,
-        state,
-    };
-    DiscriminatedUnionSchema(Schema::new(SchemaKind::DiscriminatedUnion(body)))
+    DiscriminatedUnionSchema(Schema::new(SchemaKind::DiscriminatedUnion(
+        DiscriminatedUnionBody {
+            key,
+            variants,
+            state,
+        },
+    )))
 }
 
-fn build_discriminator_state(key: &str, variants: &[Schema]) -> DiscriminatorState {
+pub(crate) fn build_discriminator_state(key: &str, variants: &[Schema]) -> DiscriminatorState {
     let mut map = std::collections::HashMap::new();
     let mut allowed = Vec::new();
 
@@ -1654,7 +1140,6 @@ fn build_discriminator_state(key: &str, variants: &[Schema]) -> DiscriminatorSta
                 ));
             }
         };
-
         let field_schema = match body.shape.iter().find(|(k, _)| k == key) {
             Some((_, s)) => s,
             None => {
@@ -1664,7 +1149,6 @@ fn build_discriminator_state(key: &str, variants: &[Schema]) -> DiscriminatorSta
                 ));
             }
         };
-
         let constant = match &field_schema.kind {
             SchemaKind::Literal(c) => c,
             _ => {
@@ -1674,7 +1158,6 @@ fn build_discriminator_state(key: &str, variants: &[Schema]) -> DiscriminatorSta
                 ));
             }
         };
-
         if field_schema.modifiers.optional {
             return DiscriminatorState::Invalid(format!(
                 "variant {}: discriminator field '{}' must not be optional",
@@ -1693,7 +1176,6 @@ fn build_discriminator_state(key: &str, variants: &[Schema]) -> DiscriminatorSta
                 index, key
             ));
         }
-
         let disc_key = match discriminant_key(constant) {
             Some(k) => k,
             None => {
@@ -1703,20 +1185,16 @@ fn build_discriminator_state(key: &str, variants: &[Schema]) -> DiscriminatorSta
                 ));
             }
         };
-
         let display = literal_descriptor(constant);
-
         if map.contains_key(&disc_key) {
             return DiscriminatorState::Invalid(format!(
                 "duplicate discriminator value '{}' in variant {}",
                 display, index
             ));
         }
-
         map.insert(disc_key, index);
         allowed.push(display);
     }
-
     DiscriminatorState::Ok { map, allowed }
 }
 
@@ -1724,8 +1202,6 @@ pub fn literal(value: impl Into<ZerxValue>) -> LiteralSchema {
     let value = value.into();
     let mut schema = Schema::new(SchemaKind::Literal(ZerxValue::Null));
     if value_depth(&value) > MAX_PARSE_DEPTH {
-        // The constant cannot be stored without deep clones/exports; a
-        // shallow placeholder keeps the node fail-closed via the marker.
         dispose(value);
         schema.modifiers.defective = true;
     } else {
@@ -1734,50 +1210,233 @@ pub fn literal(value: impl Into<ZerxValue>) -> LiteralSchema {
     LiteralSchema(schema)
 }
 
-// ---------------------------------------------------------------------------
-// Constructors
-// ---------------------------------------------------------------------------
-
-pub fn string() -> StringSchema {
-    StringSchema(Schema::new(SchemaKind::String))
+pub fn buffer() -> BufferSchema {
+    BufferSchema(Schema::new(SchemaKind::Buffer))
 }
 
-pub fn number() -> NumberSchema {
-    NumberSchema(Schema::new(SchemaKind::Number))
+pub fn uri() -> UriSchema {
+    UriSchema(Schema::new(SchemaKind::Uri))
 }
 
-pub fn boolean() -> BooleanSchema {
-    BooleanSchema(Schema::new(SchemaKind::Boolean))
+pub fn url() -> UrlSchema {
+    UrlSchema(Schema::new(SchemaKind::Url))
 }
 
-pub fn enumerate<I, S>(values: I) -> EnumSchema
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let set: Vec<String> = values.into_iter().map(Into::into).collect();
-    EnumSchema(Schema::new(SchemaKind::Enum(set)))
+pub fn json() -> JsonSchema {
+    JsonSchema(Schema::new(SchemaKind::Json))
 }
 
-pub fn null() -> NullSchema {
-    NullSchema(Schema::new(SchemaKind::Null))
+pub fn jsonschema() -> JsonschemaSchema {
+    JsonschemaSchema(Schema::new(SchemaKind::JsonSchema))
 }
 
-// ---------------------------------------------------------------------------
-// Special-type error-code catalogue
-// ---------------------------------------------------------------------------
-
-impl ErrorCode {
-    pub const INVALID_URI: ErrorCode = ErrorCode::new("invalid_uri");
-    pub const INVALID_URL: ErrorCode = ErrorCode::new("invalid_url");
+impl BufferSchema {
+    pub fn mime(mut self, mime_type: impl Into<String>) -> Self {
+        self.0.modifiers.mime = Some(mime_type.into());
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Special-type structural validators
+// Shared structural helpers (used by the compiled engine and Lua adapter)
 // ---------------------------------------------------------------------------
 
-fn is_valid_uri(s: &str) -> bool {
-    // scheme ':' path  — scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ); path non-empty
+pub(crate) fn discriminant_key(value: &ZerxValue) -> Option<DiscriminantKey> {
+    match value {
+        ZerxValue::Bool(b) => Some(DiscriminantKey::Bool(*b)),
+        ZerxValue::String(s) => Some(DiscriminantKey::Str(s.clone())),
+        ZerxValue::I64(n) => Some(DiscriminantKey::Int(*n as i128)),
+        ZerxValue::U64(n) => Some(DiscriminantKey::Int(i128::from(*n))),
+        ZerxValue::I128(n) => Some(DiscriminantKey::Int(*n)),
+        ZerxValue::U128(n) => i128::try_from(*n).ok().map(DiscriminantKey::Int),
+        _ => None,
+    }
+}
+
+pub(crate) fn literal_eq(value: &ZerxValue, constant: &ZerxValue) -> bool {
+    crate::value::value_eq(value, constant)
+}
+
+fn unique_hash(value: &ZerxValue, state: &std::collections::hash_map::RandomState) -> u64 {
+    let mut h = state.build_hasher();
+    crate::value::hash_value_bounded(value, 0, &mut h);
+    h.finish()
+}
+
+pub(crate) fn first_duplicate(items: &[ZerxValue]) -> Option<(usize, usize)> {
+    let state = std::collections::hash_map::RandomState::new();
+    first_duplicate_with(items, |item| unique_hash(item, &state))
+}
+
+fn first_duplicate_with<F: Fn(&ZerxValue) -> u64>(
+    items: &[ZerxValue],
+    hash: F,
+) -> Option<(usize, usize)> {
+    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (j, item) in items.iter().enumerate() {
+        let bucket = buckets.entry(hash(item)).or_default();
+        for &i in bucket.iter() {
+            if literal_eq(&items[i], item) {
+                return Some((i, j));
+            }
+        }
+        bucket.push(j);
+    }
+    None
+}
+
+fn literal_descriptor(value: &ZerxValue) -> String {
+    match value {
+        ZerxValue::Bool(b) => b.to_string(),
+        ZerxValue::String(s) => format!("\"{s}\""),
+        ZerxValue::I64(n) => n.to_string(),
+        ZerxValue::U64(n) => n.to_string(),
+        ZerxValue::I128(n) => n.to_string(),
+        ZerxValue::U128(n) => n.to_string(),
+        ZerxValue::F64(n) => n.to_string(),
+        _ => type_tag(value).to_string(),
+    }
+}
+
+pub(crate) fn effective_prestrip(body: &ObjectBody) -> Vec<String> {
+    let mut keys = body.prestrip_keys.clone();
+    if body.prestrip_read_only {
+        for (k, fs) in &body.shape {
+            if fs.modifiers.read_only {
+                keys.push(k.clone());
+            }
+        }
+    }
+    if body.prestrip_write_only {
+        for (k, fs) in &body.shape {
+            if fs.modifiers.write_only {
+                keys.push(k.clone());
+            }
+        }
+    }
+    keys
+}
+
+pub(crate) fn one_of_ambiguous_error(matched: usize) -> ZerxError {
+    ZerxError::new(
+        ErrorCode::ONE_OF_AMBIGUOUS,
+        format!("value matched {matched} oneOf variants; exactly one is required"),
+    )
+    .expected("exactly one oneOf variant")
+}
+
+// ---------------------------------------------------------------------------
+// Structural type gates
+// ---------------------------------------------------------------------------
+
+pub(crate) fn check_string(value: &ZerxValue) -> Result<(), ZerxError> {
+    if matches!(value, ZerxValue::String(_)) {
+        Ok(())
+    } else {
+        Err(type_mismatch("string", value))
+    }
+}
+
+pub(crate) fn check_number(value: &ZerxValue) -> Result<(), ZerxError> {
+    match value {
+        ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_) => Ok(()),
+        ZerxValue::F64(n) if n.is_finite() => Ok(()),
+        ZerxValue::F64(_) => Err(ZerxError::new(
+            ErrorCode::TYPE_MISMATCH,
+            "expected finite number",
+        )
+        .expected("number")
+        .received(type_tag(value))),
+        _ => Err(type_mismatch("number", value)),
+    }
+}
+
+pub(crate) fn check_integer(value: &ZerxValue) -> Result<(), ZerxError> {
+    match value {
+        ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_) => Ok(()),
+        _ => Err(type_mismatch("integer", value)),
+    }
+}
+
+pub(crate) fn check_float_class(value: &ZerxValue) -> Result<(), ZerxError> {
+    match value {
+        ZerxValue::F64(n) if n.is_finite() => Ok(()),
+        _ => Err(type_mismatch("number (float)", value)),
+    }
+}
+
+pub(crate) fn check_boolean(value: &ZerxValue) -> Result<(), ZerxError> {
+    if matches!(value, ZerxValue::Bool(_)) {
+        Ok(())
+    } else {
+        Err(type_mismatch("boolean", value))
+    }
+}
+
+pub(crate) fn check_enum(value: &ZerxValue, set: &[String]) -> Result<(), ZerxError> {
+    match value {
+        ZerxValue::String(s) => {
+            if set.iter().any(|v| v == s) {
+                Ok(())
+            } else {
+                Err(ZerxError::new(
+                    ErrorCode::INVALID_ENUM_VALUE,
+                    "value is not an allowed enum value",
+                )
+                .expected(set.join(", "))
+                .received(type_tag(value)))
+            }
+        }
+        _ => Err(
+            ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected string (enum)")
+                .expected("string (enum)")
+                .received(type_tag(value)),
+        ),
+    }
+}
+
+pub(crate) fn check_null(value: &ZerxValue) -> Result<(), ZerxError> {
+    if matches!(value, ZerxValue::Null) {
+        Ok(())
+    } else {
+        Err(type_mismatch("null", value))
+    }
+}
+
+pub(crate) fn check_object(value: &ZerxValue) -> Result<(), ZerxError> {
+    if matches!(value, ZerxValue::Object(_)) {
+        Ok(())
+    } else {
+        Err(type_mismatch("object", value))
+    }
+}
+
+pub(crate) fn check_array(value: &ZerxValue) -> Result<(), ZerxError> {
+    if matches!(value, ZerxValue::Array(_)) {
+        Ok(())
+    } else {
+        Err(type_mismatch("array", value))
+    }
+}
+
+pub(crate) fn check_literal(value: &ZerxValue, constant: &ZerxValue) -> Result<(), ZerxError> {
+    if literal_eq(value, constant) {
+        Ok(())
+    } else {
+        Err(ZerxError::new(
+            ErrorCode::INVALID_LITERAL,
+            "value does not match literal constant",
+        )
+        .expected(literal_descriptor(constant))
+        .received(type_tag(value)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Special types
+// ---------------------------------------------------------------------------
+
+pub(crate) fn is_valid_uri(s: &str) -> bool {
     let colon = match s.find(':') {
         Some(i) => i,
         None => return false,
@@ -1803,11 +1462,10 @@ fn url_regex() -> &'static regex::Regex {
     })
 }
 
-fn is_valid_url(s: &str) -> bool {
+pub(crate) fn is_valid_url(s: &str) -> bool {
     if !url_regex().is_match(s) {
         return false;
     }
-    // The regex guarantees the string starts with http(s)://, so "://" is present.
     let after_scheme = &s[s.find("://").unwrap() + 3..];
     let host_port_end = after_scheme
         .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
@@ -1816,7 +1474,6 @@ fn is_valid_url(s: &str) -> bool {
     if host_port.is_empty() {
         return false;
     }
-    // Split hostname and optional port (trailing ":digits")
     let (hostname, port_opt) = if let Some(colon_pos) = host_port.rfind(':') {
         let candidate = &host_port[colon_pos + 1..];
         if !candidate.is_empty() && candidate.bytes().all(|b| b.is_ascii_digit()) {
@@ -1845,292 +1502,104 @@ fn is_valid_url(s: &str) -> bool {
     true
 }
 
-// ---------------------------------------------------------------------------
-// Special-type type-check delegates
-// ---------------------------------------------------------------------------
-
 pub(crate) fn check_buffer(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::Bytes(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected buffer")
-            .expected("buffer")
-            .received(type_tag(value))),
+    if matches!(value, ZerxValue::Bytes(_)) {
+        Ok(())
+    } else {
+        Err(type_mismatch("buffer", value))
     }
 }
 
 pub(crate) fn check_uri(value: &ZerxValue) -> Result<(), ZerxError> {
     match value {
-        ZerxValue::String(s) => {
-            if is_valid_uri(s) {
-                Ok(())
-            } else {
-                Err(
-                    ZerxError::new(ErrorCode::INVALID_URI, "string is not a valid URI")
-                        .expected("uri"),
-                )
-            }
+        ZerxValue::String(s) if is_valid_uri(s) => Ok(()),
+        ZerxValue::String(_) => {
+            Err(ZerxError::new(ErrorCode::INVALID_URI, "string is not a valid URI").expected("uri"))
         }
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected uri")
-            .expected("uri")
-            .received(type_tag(value))),
+        _ => Err(type_mismatch("uri", value)),
     }
 }
 
 pub(crate) fn check_url(value: &ZerxValue) -> Result<(), ZerxError> {
     match value {
-        ZerxValue::String(s) => {
-            if is_valid_url(s) {
-                Ok(())
-            } else {
-                Err(
-                    ZerxError::new(ErrorCode::INVALID_URL, "string is not a valid URL")
-                        .expected("url"),
-                )
-            }
+        ZerxValue::String(s) if is_valid_url(s) => Ok(()),
+        ZerxValue::String(_) => {
+            Err(ZerxError::new(ErrorCode::INVALID_URL, "string is not a valid URL").expected("url"))
         }
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected url")
-            .expected("url")
-            .received(type_tag(value))),
+        _ => Err(type_mismatch("url", value)),
     }
-}
-
-pub(crate) fn check_json(_value: &ZerxValue) -> Result<(), ZerxError> {
-    Ok(())
 }
 
 pub(crate) fn check_jsonschema(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::Object(_) => Ok(()),
-        _ => Err(ZerxError::new(ErrorCode::TYPE_MISMATCH, "expected object")
-            .expected("object")
-            .received(type_tag(value))),
-    }
+    check_object(value)
 }
-
-// ---------------------------------------------------------------------------
-// Special-type builder newtypes
-// ---------------------------------------------------------------------------
-
-/// Builder for `buffer` schemas. Accepts only `ZerxValue::Bytes` (no coercion).
-///
-/// ```compile_fail
-/// use zerx::buffer;
-/// let _ = buffer().min(3);   // ERROR: no method `min` on BufferSchema
-/// ```
-#[derive(Clone)]
-pub struct BufferSchema(Schema);
-
-/// Builder for `uri` schemas. Validates the RFC 3986 scheme/path structure.
-///
-/// ```compile_fail
-/// use zerx::uri;
-/// let _ = uri().min(3);   // ERROR: no method `min` on UriSchema
-/// ```
-#[derive(Clone)]
-pub struct UriSchema(Schema);
-
-/// Builder for `url` schemas. Validates HTTP/HTTPS URL structure.
-///
-/// ```compile_fail
-/// use zerx::url;
-/// let _ = url().min(3);   // ERROR: no method `min` on UrlSchema
-/// ```
-#[derive(Clone)]
-pub struct UrlSchema(Schema);
-
-/// Builder for `json` schemas. Accepts any serde-bridgeable value; identity parse.
-///
-/// ```compile_fail
-/// use zerx::json;
-/// let _ = json().min(3);   // ERROR: no method `min` on JsonSchema
-/// ```
-#[derive(Clone)]
-pub struct JsonSchema(Schema);
-
-/// Builder for `jsonschema` schemas. Accepts only `ZerxValue::Object`; any other
-/// variant fails with `TYPE_MISMATCH` (`expected` = `object`). Identity parse.
-///
-/// ```compile_fail
-/// use zerx::jsonschema;
-/// let _ = jsonschema().min(3);   // ERROR: no method `min` on JsonschemaSchema
-/// ```
-#[derive(Clone)]
-pub struct JsonschemaSchema(Schema);
-
-impl BuilderInner for BufferSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for UriSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for UrlSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for JsonSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-impl BuilderInner for JsonschemaSchema {
-    fn schema_mut(&mut self) -> &mut Schema {
-        &mut self.0
-    }
-}
-
-impl From<BufferSchema> for Schema {
-    fn from(b: BufferSchema) -> Schema {
-        b.0
-    }
-}
-impl From<UriSchema> for Schema {
-    fn from(b: UriSchema) -> Schema {
-        b.0
-    }
-}
-impl From<UrlSchema> for Schema {
-    fn from(b: UrlSchema) -> Schema {
-        b.0
-    }
-}
-impl From<JsonSchema> for Schema {
-    fn from(b: JsonSchema) -> Schema {
-        b.0
-    }
-}
-impl From<JsonschemaSchema> for Schema {
-    fn from(b: JsonschemaSchema) -> Schema {
-        b.0
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Special-type inherent methods
-// ---------------------------------------------------------------------------
-
-impl BufferSchema {
-    /// Set the MIME type for this buffer. Writes `modifiers.mime` (same field as
-    /// `mime_format`); read by JSON Schema export to emit `contentMediaType`.
-    pub fn mime(mut self, mime_type: impl Into<String>) -> Self {
-        self.0.modifiers.mime = Some(mime_type.into());
-        self
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Special-type constructors
-// ---------------------------------------------------------------------------
-
-pub fn buffer() -> BufferSchema {
-    BufferSchema(Schema::new(SchemaKind::Buffer))
-}
-
-pub fn uri() -> UriSchema {
-    UriSchema(Schema::new(SchemaKind::Uri))
-}
-
-pub fn url() -> UrlSchema {
-    UrlSchema(Schema::new(SchemaKind::Url))
-}
-
-pub fn json() -> JsonSchema {
-    JsonSchema(Schema::new(SchemaKind::Json))
-}
-
-pub fn jsonschema() -> JsonschemaSchema {
-    JsonschemaSchema(Schema::new(SchemaKind::JsonSchema))
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::ParseContext;
-    use crate::{Modify, Schema};
+    use crate::Modify;
+    use serde_json::json;
 
-    // Helper: validate a builder against a serializable value
+    fn s<B: Into<Schema>>(builder: B) -> Schema {
+        builder.into()
+    }
+
+    fn compile<B: Into<Schema>>(builder: B) -> crate::CompiledSchema {
+        s(builder).compile().expect("schema compiles")
+    }
+
     fn val<B: Into<Schema>>(
         builder: B,
-        v: &(impl serde::Serialize + ?Sized),
+        value: &(impl serde::Serialize + ?Sized),
     ) -> Result<ZerxValue, ZerxError> {
-        let s: Schema = builder.into();
-        s.validate(v)
+        compile(builder).validate(value)
     }
 
-    // 1. string type check
-    #[test]
-    fn string_type_check() {
-        assert!(val(string(), "hi").is_ok());
-        let err = val(string(), &7i32).unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err.expected.as_deref(), Some("string"));
-        assert_eq!(err.received.as_deref(), Some("number"));
-
-        let err2 = val(string(), &true).unwrap_err();
-        assert_eq!(err2.received.as_deref(), Some("boolean"));
-
-        let err3 = val(string(), &()).unwrap_err();
-        assert_eq!(err3.received.as_deref(), Some("null"));
-    }
-
-    // 2. string min/max
     #[test]
     fn string_min_max() {
-        // min
         assert!(val(string().min(2), "hi").is_ok());
-        assert!(val(string().min(2), "ab").is_ok()); // boundary passes
-        let err = val(string().min(2), "h").unwrap_err();
-        assert_eq!(err.code, ErrorCode::STRING_TOO_SHORT);
+        assert!(val(string().min(2), "ab").is_ok());
+        assert_eq!(
+            val(string().min(2), "h").unwrap_err().code,
+            ErrorCode::STRING_TOO_SHORT
+        );
 
-        // max
         assert!(val(string().max(3), "hey").is_ok());
-        assert!(val(string().max(3), "hey").is_ok()); // boundary passes
-        let err2 = val(string().max(3), "heyy").unwrap_err();
-        assert_eq!(err2.code, ErrorCode::STRING_TOO_LONG);
+        assert_eq!(
+            val(string().max(3), "heyy").unwrap_err().code,
+            ErrorCode::STRING_TOO_LONG
+        );
 
-        // json_schema fragments
-        let frag_min = MinLength(2).json_schema();
-        assert_eq!(frag_min["minLength"], serde_json::json!(2));
-        let frag_max = MaxLength(3).json_schema();
-        assert_eq!(frag_max["maxLength"], serde_json::json!(3));
+        let frag = compile(string().min(2).max(3)).to_json_schema().unwrap();
+        assert_eq!(frag["minLength"], json!(2));
+        assert_eq!(frag["maxLength"], json!(3));
     }
 
-    // 3. string regex / pattern
     #[test]
     fn string_regex_and_pattern() {
         let re_schema = string().regex(r"^\d{5}$");
-        assert!(val(re_schema, "12345").is_ok());
-        let err = val(string().regex(r"^\d{5}$"), "abc").unwrap_err();
-        assert_eq!(err.code, ErrorCode::PATTERN_MISMATCH);
+        assert!(val(string().regex(r"^\d{5}$"), "12345").is_ok());
+        assert_eq!(
+            val(string().regex(r"^\d{5}$"), "abc").unwrap_err().code,
+            ErrorCode::PATTERN_MISMATCH
+        );
 
-        // pattern alias behaves identically
+        // `pattern` is the alias with identical matching and error behavior.
         assert!(val(string().pattern(r"^\d{5}$"), "12345").is_ok());
-        let err2 = val(string().pattern(r"^\d{5}$"), "abc").unwrap_err();
-        assert_eq!(err2.code, ErrorCode::PATTERN_MISMATCH);
+        assert_eq!(
+            val(string().pattern(r"^\d{5}$"), "abc").unwrap_err().code,
+            ErrorCode::PATTERN_MISMATCH
+        );
 
-        // invalid pattern → PATTERN_INVALID at validate time
-        let err3 = val(string().regex("("), "any").unwrap_err();
-        assert_eq!(err3.code, ErrorCode::PATTERN_INVALID);
+        // Invalid patterns are diagnosed during compilation, before execution.
+        let err = s(string().regex("(")).compile().unwrap_err();
+        assert_eq!(err.code, ErrorCode::PATTERN_INVALID);
+        assert_eq!(err.path, vec!["pattern"]);
 
-        // json_schema preserves source even for invalid pattern
-        let p = Pattern::new(r"^\d{5}$");
-        let frag = p.json_schema();
-        assert_eq!(frag["pattern"], serde_json::json!(r"^\d{5}$"));
-
-        let p_inv = Pattern::new("(");
-        let frag_inv = p_inv.json_schema();
-        assert_eq!(frag_inv["pattern"], serde_json::json!("("));
+        let frag = compile(re_schema).to_json_schema().unwrap();
+        assert_eq!(frag["pattern"], json!(r"^\d{5}$"));
     }
 
-    // 3b. pattern sources are read as ECMA-262 with intersection semantics.
     #[test]
     fn string_pattern_uses_ecma_semantics() {
         // `\d` is ASCII digits only, not every Unicode decimal digit.
@@ -2138,14 +1607,13 @@ mod tests {
             val(string().regex(r"^\d+$"), "١٢٣").unwrap_err().code,
             ErrorCode::PATTERN_MISMATCH
         );
-        // A Rust-only inline flag is invalid ECMA, so the pattern is invalid.
+        // A Rust-only inline flag is invalid ECMA, so compilation refuses it.
         assert_eq!(
-            val(string().regex("(?i)a"), "a").unwrap_err().code,
+            s(string().regex("(?i)a")).compile().unwrap_err().code,
             ErrorCode::PATTERN_INVALID
         );
     }
 
-    // 4. string email / uuid
     #[test]
     fn string_email_uuid() {
         assert!(val(string().email(), "a@b.co").is_ok());
@@ -2157,7 +1625,10 @@ mod tests {
             val(string().email(), "a b@c.d").unwrap_err().code,
             ErrorCode::INVALID_EMAIL
         );
-        assert_eq!(Email.json_schema()["format"], serde_json::json!("email"));
+        assert_eq!(
+            compile(string().email()).to_json_schema().unwrap()["format"],
+            json!("email")
+        );
 
         let uuid_ok = "550e8400-e29b-41d4-a716-446655440000";
         let uuid_upper = "550E8400-E29B-41D4-A716-446655440000";
@@ -2173,27 +1644,51 @@ mod tests {
                 .code,
             ErrorCode::INVALID_UUID
         );
-        assert_eq!(Uuid.json_schema()["format"], serde_json::json!("uuid"));
-    }
-
-    // 5. multiline is a meta hint, not a validator
-    #[test]
-    fn multiline_is_meta_hint() {
-        let b = string().multiline(3);
-        assert!(
-            b.0.modifiers
-                .meta
-                .get("x-ui-multiline")
-                .unwrap()
-                .is_identical(&ZerxValue::U64(3)),
-            "expected identical representation"
+        assert_eq!(
+            compile(string().uuid()).to_json_schema().unwrap()["format"],
+            json!("uuid")
         );
-        assert_eq!(b.0.validators.len(), 0);
-        // still validates successfully
-        assert!(val(string().multiline(3), "x").is_ok());
     }
 
-    // 6. number type check
+    #[test]
+    fn uri_happy_and_sad() {
+        assert!(val(uri(), "https://example.com").is_ok());
+        assert!(val(uri(), "mailto:a@b.co").is_ok());
+        assert!(val(uri(), "urn:isbn:123").is_ok());
+
+        for bad in ["not a uri", "://nohost", ":path"] {
+            let err = val(uri(), bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_URI, "{bad}");
+            assert_eq!(err.expected.as_deref(), Some("uri"));
+        }
+
+        let err_num = val(uri(), &7i32).unwrap_err();
+        assert_eq!(err_num.code, ErrorCode::TYPE_MISMATCH);
+        assert_eq!(err_num.expected.as_deref(), Some("uri"));
+    }
+
+    #[test]
+    fn url_happy_and_sad() {
+        assert!(val(url(), "http://example.com").is_ok());
+        assert!(val(url(), "https://example.com:8080/path?q=1#frag").is_ok());
+        assert!(val(url(), "http://localhost").is_ok());
+
+        for bad in [
+            "ftp://example.com",
+            "http://exa..mple.com",
+            "http://nodot",
+            "http://example.com:99999",
+        ] {
+            let err = val(url(), bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_URL, "{bad}");
+            assert_eq!(err.expected.as_deref(), Some("url"));
+        }
+
+        let err_bool = val(url(), &true).unwrap_err();
+        assert_eq!(err_bool.code, ErrorCode::TYPE_MISMATCH);
+        assert_eq!(err_bool.expected.as_deref(), Some("url"));
+    }
+
     #[test]
     fn number_type_check() {
         assert!(val(number(), &7i32).is_ok());
@@ -2209,572 +1704,88 @@ mod tests {
         let err2 = val(number(), &true).unwrap_err();
         assert_eq!(err2.code, ErrorCode::TYPE_MISMATCH);
 
-        // non-finite F64 via parse_present
-        let s: Schema = number().into();
-        let mut ctx = ParseContext::new();
-        let nan_err = s
-            .parse_present(&ZerxValue::F64(f64::NAN), &mut ctx)
-            .unwrap_err();
-        assert_eq!(nan_err.code, ErrorCode::TYPE_MISMATCH);
-
-        let inf_err = s
-            .parse_present(&ZerxValue::F64(f64::INFINITY), &mut ctx)
-            .unwrap_err();
-        assert_eq!(inf_err.code, ErrorCode::TYPE_MISMATCH);
-    }
-
-    // 7. number min/max with integer-literal ergonomics
-    #[test]
-    fn number_min_max() {
-        assert!(val(number().min(0), &0i32).is_ok());
-        assert!(val(number().min(0), &5i32).is_ok());
-        let err = val(number().min(0), &-1i32).unwrap_err();
-        assert_eq!(err.code, ErrorCode::NUMBER_TOO_SMALL);
-
-        assert!(val(number().max(9), &9i32).is_ok());
-        let err2 = val(number().max(9), &10i32).unwrap_err();
-        assert_eq!(err2.code, ErrorCode::NUMBER_TOO_LARGE);
-
-        let frag_min = MinValue(0.0.into()).json_schema();
-        assert_eq!(frag_min["minimum"], serde_json::json!(0.0));
-        let frag_max = MaxValue(9.0.into()).json_schema();
-        assert_eq!(frag_max["maximum"], serde_json::json!(9.0));
-    }
-
-    #[test]
-    fn integer_bounds_compare_exactly() {
-        use crate::ZerxValue as V;
-        let p53: i64 = 1 << 53;
-        let check = |s: &NumberSchema, v: V, ok: bool| {
-            let schema: Schema = s.clone().into();
-            assert_eq!(schema.validate(&v).is_ok(), ok, "{v:?}");
-        };
-        // pygmalion's maximum and its neighbours.
-        let m = number().int().max_bound(9223372036854774784i64);
-        check(&m, V::I64(9223372036854774783), true);
-        check(&m, V::I64(9223372036854774784), true);
-        check(&m, V::I64(9223372036854774785), false);
-        // i64::MAX via I64, and i64::MAX + 1 via U64 and integral F64.
-        let m = number().int().max_bound(i64::MAX);
-        check(&m, V::I64(i64::MAX), true);
-        check(&m, V::U64(i64::MAX as u64 + 1), false);
-        check(&m, V::F64(9223372036854775808.0), false);
-        // i64::MIN and i64::MIN - 1 via I128.
-        let m = number().int().min_bound(i64::MIN);
-        check(&m, V::I64(i64::MIN), true);
-        check(&m, V::I128(i64::MIN as i128 - 1), false);
-        // 2^53 bound and both neighbours, signed, unsigned and integral F64.
-        let m = number().int().max_bound(p53);
-        check(&m, V::I64(p53 - 1), true);
-        check(&m, V::I64(p53), true);
-        check(&m, V::I64(p53 + 1), false);
-        check(&m, V::U64(p53 as u64 + 1), false);
-        check(&m, V::F64(p53 as f64), true);
-        check(&m, V::F64(9007199254740994.0), false);
-        let m = number().int().min_bound(p53);
-        check(&m, V::I64(p53 - 1), false);
-        check(&m, V::U64(p53 as u64), true);
-        check(&m, V::I128(p53 as i128 + 1), true);
-        // u64 and 128-bit bounds.
-        let m = number().int().max_bound(u64::MAX);
-        check(&m, V::U64(u64::MAX), true);
-        check(&m, V::U128(u64::MAX as u128 + 1), false);
-        let m = number().int().min_bound(i128::MIN).max_bound(u128::MAX);
-        check(&m, V::I128(i128::MIN), true);
-        check(&m, V::U128(u128::MAX), true);
-        // A non-integral F64 against an integer bound compares exactly.
-        let m = number().min_bound(3i64);
-        check(&m, V::F64(2.5), false);
-        check(&m, V::F64(3.5), true);
-        let m = number().max_bound(3i64);
-        check(&m, V::F64(2.5), true);
-        check(&m, V::F64(3.5), false);
-        // Nullable integer.
-        let n: Schema = number().int().max_bound(i64::MAX).nullable().into();
-        assert!(n.validate(&()).is_ok());
-        assert!(n.validate(&V::U64(i64::MAX as u64 + 1)).is_err());
-        // Integer bounds export exactly.
-        let e: Schema = number()
-            .int()
-            .min_bound(i64::MIN)
-            .max_bound(i64::MAX)
-            .into();
-        let j = e.to_json_schema();
-        assert_eq!(j["minimum"], serde_json::json!(i64::MIN));
-        assert_eq!(j["maximum"], serde_json::json!(i64::MAX));
-        // Values beyond the signed ranges, and huge integral floats, compare
-        // by exact magnitude (no wrapping or saturating casts).
-        let m = number().int().min_bound(i64::MIN).max_bound(i64::MAX);
-        check(&m, V::U64(u64::MAX), false);
-        check(&m, V::U128(i128::MAX as u128 + 1), false);
-        check(&m, V::U128(u128::MAX), false);
-        check(&m, V::F64(1e40), false);
-        check(&m, V::F64(-1e40), false);
-        check(&m, V::F64(1e300), false);
-        check(&m, V::I128(i128::MIN), false);
-        let lo = number().int().min_bound(i64::MIN);
-        check(&lo, V::F64(1e40), true);
-        check(&lo, V::U128(u128::MAX), true);
-        check(&lo, V::I64(i64::MIN + 1), true);
-        let hi = number().int().max_bound(u128::MAX);
-        check(&hi, V::F64(1e40), false);
-        check(&hi, V::F64(3.0e38), true);
-        // A 128-bit bound JSON cannot hold exports as the nearest float on
-        // the strict side: never below a minimum, never above a maximum.
-        let w: Schema = number()
-            .int()
-            .min_bound(i128::MAX)
-            .max_bound(u128::MAX)
-            .into();
-        let j = w.to_json_schema();
-        let lo = j["minimum"].as_f64().unwrap();
-        let hi = j["maximum"].as_f64().unwrap();
-        assert_ne!(
-            cmp_float_int(lo, (false, i128::MAX as u128)),
-            Some(std::cmp::Ordering::Less)
-        );
-        assert_ne!(
-            cmp_float_int(hi, (false, u128::MAX)),
-            Some(std::cmp::Ordering::Greater)
-        );
-    }
-
-    #[test]
-    fn min_max_accept_any_into_f64() {
-        // Source compatibility with the pre-3.1.0 signature: generic
-        // `T: Into<f64>` helpers and user types convertible to f64 compile.
-        struct Celsius(f64);
-        impl From<Celsius> for f64 {
-            fn from(c: Celsius) -> f64 {
-                c.0
-            }
-        }
-        fn at_least<T: Into<f64>>(n: T) -> NumberSchema {
-            number().min(n)
-        }
-        fn at_most<T: Into<f64>>(n: T) -> NumberSchema {
-            number().max(n)
-        }
-        let s: Schema = at_least(Celsius(-5.0)).into();
-        assert!(s.validate(&-5i32).is_ok());
-        assert!(s.validate(&-6i32).is_err());
-        let s: Schema = at_most(10u8).into();
-        assert!(s.validate(&10i32).is_ok());
-        assert!(s.validate(&11i32).is_err());
-    }
-
-    // 8. number int
-    #[test]
-    fn number_int() {
-        assert!(val(number().int(), &7i64).is_ok());
-        assert!(val(number().int(), &4.0f64).is_ok());
-        let err = val(number().int(), &2.5f64).unwrap_err();
-        assert_eq!(err.code, ErrorCode::NOT_INTEGER);
-
-        let frag = IntValidator.json_schema();
-        assert_eq!(frag["type"], serde_json::json!("integer"));
-    }
-
-    // 9. boolean type check
-    #[test]
-    fn boolean_type_check() {
-        assert!(val(boolean(), &true).is_ok());
-        assert!(val(boolean(), &false).is_ok());
-        let err = val(boolean(), &1i32).unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err.expected.as_deref(), Some("boolean"));
-        let err2 = val(boolean(), "true").unwrap_err();
-        assert_eq!(err2.code, ErrorCode::TYPE_MISMATCH);
-    }
-
-    // 10. enumerate
-    #[test]
-    fn enumerate_check() {
-        let e = enumerate(["user", "assistant", "system"]);
-        assert!(val(e, "assistant").is_ok());
-
-        let err = val(enumerate(["user", "assistant", "system"]), "other").unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_ENUM_VALUE);
-        // expected lists the allowed values
-        let exp = err.expected.as_deref().unwrap_or("");
-        assert!(exp.contains("user"));
-        assert!(exp.contains("assistant"));
-        // received is a descriptor, not the raw value
-        assert_eq!(err.received.as_deref(), Some("string"));
-
-        let err2 = val(enumerate(["user"]), &7i32).unwrap_err();
-        assert_eq!(err2.code, ErrorCode::TYPE_MISMATCH);
-    }
-
-    // 11. null type
-    #[test]
-    fn null_type_check() {
-        assert!(val(null(), &()).is_ok());
-        let err = val(null(), &0i32).unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err.expected.as_deref(), Some("null"));
-        let err2 = val(null(), &false).unwrap_err();
-        assert_eq!(err2.code, ErrorCode::TYPE_MISMATCH);
-    }
-
-    // 12. type-specific-method composition
-    #[test]
-    fn composition() {
-        // string().min(3).optional() and reverse order
-        let s1: Schema = string().min(3).optional().into();
-        let s2: Schema = string().optional().min(3).into();
-
-        let err1 = s1.validate("hi").unwrap_err();
-        assert_eq!(err1.code, ErrorCode::STRING_TOO_SHORT);
-        let err2 = s2.validate("hi").unwrap_err();
-        assert_eq!(err2.code, ErrorCode::STRING_TOO_SHORT);
-
-        assert!(s1.validate("hello").is_ok());
-        assert!(s2.validate("hello").is_ok());
-
-        // optional: missing yields Ok(None)
-        let mut ctx = ParseContext::new();
-        assert_eq!(s1.parse_field(None, &mut ctx).unwrap(), None);
-
-        // number().int().min(0).max(9)
-        let n: Schema = number().int().min(0).max(9).into();
-        assert!(n.validate(&5i32).is_ok());
-        let err3 = n.validate(&-1i32).unwrap_err();
-        assert_eq!(err3.code, ErrorCode::NUMBER_TOO_SMALL);
-        let err4 = n.validate(&2.5f64).unwrap_err();
-        assert_eq!(err4.code, ErrorCode::NOT_INTEGER);
-    }
-
-    // 13. negative compile-guarantee is in the doc comment on BooleanSchema
-
-    // 14. check_type → validators ordering observable
-    #[test]
-    fn check_type_before_validators() {
-        let s: Schema = number().min(5).into();
-        let err = s.validate("hi").unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-    }
-
-    // 15. Clone immutability with validators
-    #[test]
-    fn clone_immutability_with_validators() {
-        let base = string().min(1);
-        let s2: Schema = base.clone().max(5).into();
-        let s1: Schema = base.into();
-        assert_eq!(s1.validators.len(), 1);
-        assert_eq!(s2.validators.len(), 2);
-    }
-
-    // 16. SchemaKind dispatch + Debug
-    #[test]
-    fn schema_kind_debug() {
-        let cases: &[(&str, Schema)] = &[
-            ("String", string().into()),
-            ("Number", number().into()),
-            ("Boolean", boolean().into()),
-            ("Enum", enumerate(["a"]).into()),
-            ("Null", null().into()),
-        ];
-        for (expected, s) in cases {
-            let debug = format!("{:?}", s);
-            assert!(
-                debug.contains(expected),
-                "expected kind {expected} in debug output: {debug}"
+        let compiled = compile(number());
+        for non_finite in [f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                compiled
+                    .check(&ZerxValue::F64(non_finite))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::TYPE_MISMATCH
             );
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Complex-type tests
-    // -----------------------------------------------------------------------
-
-    // object type check
     #[test]
-    fn object_type_check() {
-        let o = object([("a", number().into())]);
-        let err = val(o.clone(), &7i32).unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err.expected.as_deref(), Some("object"));
-
+    fn number_min_max() {
+        assert!(val(number().min(0), &0i32).is_ok());
+        assert!(val(number().min(0), &5i32).is_ok());
         assert_eq!(
-            val(o.clone(), "hi").unwrap_err().code,
-            ErrorCode::TYPE_MISMATCH
-        );
-        assert_eq!(val(o, &true).unwrap_err().code, ErrorCode::TYPE_MISMATCH);
-    }
-
-    // object constructor duplicate-key semantics (last-write-wins, first-occurrence order)
-    #[test]
-    fn object_duplicate_key_semantics() {
-        // Duplicate key: second entry's schema replaces first, but key stays at first position.
-        // The second schema is number(), so "a" must be validated as a number.
-        let o: Schema = object([
-            ("a", string().into()),
-            ("b", number().into()),
-            ("a", number().into()), // replaces the string() at first-occurrence position
-        ])
-        .into();
-
-        // Valid: a=1 (number), b=2 — the string() schema was replaced
-        assert!(o.validate(&serde_json::json!({"a": 1, "b": 2})).is_ok());
-
-        // Key order: "a" at first-occurrence position (0), "b" at position 1
-        let ok = o.validate(&serde_json::json!({"a": 1, "b": 2})).unwrap();
-        let keys: Vec<&str> = ok.as_object().unwrap().iter().map(|(k, _)| k).collect();
-        assert_eq!(keys, vec!["a", "b"]);
-
-        // Shape has only two entries (the duplicate was merged)
-        if let crate::schema::SchemaKind::Object(ref body) = o.kind {
-            assert_eq!(body.shape.len(), 2);
-        }
-    }
-
-    // object strict (default)
-    #[test]
-    fn object_strict_default() {
-        #[derive(serde::Serialize)]
-        struct WithExtra {
-            a: i64,
-            extra: i64,
-        }
-        #[derive(serde::Serialize)]
-        struct JustA {
-            a: i64,
-        }
-
-        let o = object([("a", number().into())]);
-        let err = val(o.clone(), &WithExtra { a: 1, extra: 2 }).unwrap_err();
-        assert_eq!(err.code, ErrorCode::UNKNOWN_PROPERTY);
-        assert!(!err.path.is_empty());
-
-        let ok = val(o, &JustA { a: 1 }).unwrap();
-        let map = ok.as_object().unwrap();
-        assert!(
-            map.get("a").unwrap().is_identical(&ZerxValue::I64(1)),
-            "expected identical representation"
-        );
-        assert_eq!(map.len(), 1);
-    }
-
-    // object passthrough
-    #[test]
-    fn object_passthrough() {
-        use serde_json::json;
-
-        #[derive(serde::Serialize)]
-        struct Input {
-            a: i64,
-            extra: &'static str,
-        }
-
-        let o = object([("a", number().into())]).passthrough();
-        let ok = val(o, &Input { a: 1, extra: "x" }).unwrap();
-        let map = ok.as_object().unwrap();
-        assert!(map.get("a").is_some());
-        assert!(map.get("extra").is_some());
-        // Key order: shape first, then passthrough
-        let keys: Vec<&str> = map.iter().map(|(k, _)| k).collect();
-        assert_eq!(keys, vec!["a", "extra"]);
-        // Extra field preserved verbatim
-        assert!(
-            map.get("extra")
-                .unwrap()
-                .is_identical(&ZerxValue::from_serialize(&json!("x")).unwrap()),
-            "expected identical representation"
-        );
-    }
-
-    // object strip
-    #[test]
-    fn object_strip() {
-        #[derive(serde::Serialize)]
-        struct Input {
-            a: i64,
-            extra: &'static str,
-        }
-
-        let o = object([("a", number().into())]).strip();
-        let ok = val(o, &Input { a: 1, extra: "x" }).unwrap();
-        let map = ok.as_object().unwrap();
-        assert!(map.get("a").is_some());
-        assert!(map.get("extra").is_none());
-    }
-
-    // object field errors carry path
-    #[test]
-    fn object_field_error_path() {
-        #[derive(serde::Serialize)]
-        struct AgeInput {
-            age: &'static str,
-        }
-
-        let o = object([("age", number().into())]);
-        let err = val(o, &AgeInput { age: "x" }).unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err.path, vec!["age"]);
-
-        // Nested
-        #[derive(serde::Serialize)]
-        struct Nested {
-            user: AgeInput,
-        }
-        let nested = object([("user", object([("age", number().into())]).into())]);
-        let err2 = val(
-            nested,
-            &Nested {
-                user: AgeInput { age: "x" },
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err2.path, vec!["user", "age"]);
-    }
-
-    // object optional / default / required
-    #[test]
-    fn object_optional_default_required() {
-        use serde_json::json;
-
-        // {a: optional, b: default(5), c: required}
-        let schema = object([
-            ("a", number().optional().into()),
-            ("b", number().default(5i64).into()),
-            ("c", number().into()),
-        ]);
-
-        #[derive(serde::Serialize)]
-        struct JustC {
-            c: i64,
-        }
-
-        let ok = val(schema.clone(), &JustC { c: 1 }).unwrap();
-        let map = ok.as_object().unwrap();
-        assert!(
-            map.get("a").is_none(),
-            "optional absent field should be omitted"
-        );
-        assert!(
-            map.get("b").unwrap().is_identical(&ZerxValue::I64(5)),
-            "expected identical representation"
-        );
-        assert!(
-            map.get("c").unwrap().is_identical(&ZerxValue::I64(1)),
-            "expected identical representation"
+            val(number().min(0), &-1i32).unwrap_err().code,
+            ErrorCode::NUMBER_TOO_SMALL
         );
 
-        // Missing required field
-        let schema2 = object([
-            ("a", number().optional().into()),
-            ("b", number().default(5i64).into()),
-            ("c", number().into()),
-        ]);
-        let err = val(schema2, &json!({})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::REQUIRED);
-        assert_eq!(err.path, vec!["c"]);
+        assert!(val(number().max(9), &9i32).is_ok());
+        assert_eq!(
+            val(number().max(9), &10i32).unwrap_err().code,
+            ErrorCode::NUMBER_TOO_LARGE
+        );
+
+        // The float-bound path is retained for decimal bounds.
+        assert_eq!(
+            val(number().min(1.5), &1.25f64).unwrap_err().code,
+            ErrorCode::NUMBER_TOO_SMALL
+        );
+        assert_eq!(
+            val(number().max(1.5), &1.75f64).unwrap_err().code,
+            ErrorCode::NUMBER_TOO_LARGE
+        );
+
+        let frag = compile(number().min(0).max(9)).to_json_schema().unwrap();
+        assert_eq!(frag["minimum"], json!(0.0));
+        assert_eq!(frag["maximum"], json!(9.0));
     }
 
-    // array
     #[test]
-    fn array_type_and_element() {
-        let a = array(number());
-        assert!(val(a.clone(), &vec![1i64, 2, 3]).is_ok());
+    fn enumerate_check() {
+        let e = enumerate(["user", "assistant", "system"]);
+        assert!(val(enumerate(["user", "assistant", "system"]), "assistant").is_ok());
 
-        let err = val(a.clone(), &7i32).unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err.expected.as_deref(), Some("array"));
+        let err = val(enumerate(["user", "assistant", "system"]), "other").unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_ENUM_VALUE);
+        let exp = err.expected.as_deref().unwrap_or("");
+        assert!(exp.contains("user"));
+        assert!(exp.contains("assistant"));
+        assert_eq!(err.received.as_deref(), Some("string"));
 
-        // Element error with path
-        let mixed: Vec<serde_json::Value> = vec![
-            serde_json::json!(1),
-            serde_json::json!("x"),
-            serde_json::json!(3),
-        ];
-        let err2 = val(array(number()), &mixed).unwrap_err();
+        let err2 = val(enumerate(["user"]), &7i32).unwrap_err();
         assert_eq!(err2.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err2.path, vec!["1"]);
+        assert!(val(e, "user").is_ok());
     }
 
-    // array min/max and json_schema fragments
     #[test]
     fn array_min_max() {
         assert!(val(array(number()).min(2), &vec![1i64, 2]).is_ok());
-        let err = val(array(number()).min(2), &vec![1i64]).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ARRAY_TOO_SHORT);
+        assert_eq!(
+            val(array(number()).min(2), &vec![1i64]).unwrap_err().code,
+            ErrorCode::ARRAY_TOO_SHORT
+        );
 
         assert!(val(array(number()).max(2), &vec![1i64, 2]).is_ok());
-        let err2 = val(array(number()).max(2), &vec![1i64, 2, 3]).unwrap_err();
-        assert_eq!(err2.code, ErrorCode::ARRAY_TOO_LONG);
-
         assert_eq!(
-            ArrayMinLength(2).json_schema()["minItems"],
-            serde_json::json!(2)
+            val(array(number()).max(2), &vec![1i64, 2, 3])
+                .unwrap_err()
+                .code,
+            ErrorCode::ARRAY_TOO_LONG
         );
-        assert_eq!(
-            ArrayMaxLength(2).json_schema()["maxItems"],
-            serde_json::json!(2)
-        );
+
+        let frag = compile(array(number()).min(2).max(2))
+            .to_json_schema()
+            .unwrap();
+        assert_eq!(frag["minItems"], json!(2));
+        assert_eq!(frag["maxItems"], json!(2));
     }
 
-    // record
-    #[test]
-    fn record_type_and_values() {
-        use serde_json::json;
-
-        let r = record(number());
-        let ok = val(r.clone(), &json!({"x": 1, "y": 2})).unwrap();
-        let map = ok.as_object().unwrap();
-        assert!(map.get("x").is_some());
-        assert!(map.get("y").is_some());
-
-        let err = val(record(number()), &7i32).unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err.expected.as_deref(), Some("object"));
-
-        let mixed = json!({"x": 1, "y": "z"});
-        let err2 = val(record(number()), &mixed).unwrap_err();
-        assert_eq!(err2.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err2.path, vec!["y"]);
-    }
-
-    // tuple
-    #[test]
-    fn tuple_validation() {
-        let t = tuple([string().into(), number().into()]);
-        let ok_input: (&str, i64) = ("a", 1);
-        assert!(val(t.clone(), &ok_input).is_ok());
-
-        // Wrong length
-        let err = val(
-            tuple([string().into(), number().into()]),
-            &vec![serde_json::json!("a")],
-        )
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::TUPLE_LENGTH_MISMATCH);
-
-        // Element type error
-        let bad: (&str, &str) = ("a", "b");
-        let err2 = val(tuple([string().into(), number().into()]), &bad).unwrap_err();
-        assert_eq!(err2.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err2.path, vec!["1"]);
-
-        // Non-array
-        let err3 = val(tuple([string().into()]), &7i32).unwrap_err();
-        assert_eq!(err3.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err3.expected.as_deref(), Some("array"));
-    }
-
-    // union
-    #[test]
-    fn union_matching() {
-        let u = union([number().into(), string().into()]);
-        assert!(val(u.clone(), &1i64).is_ok());
-        assert!(val(u.clone(), "x").is_ok());
-
-        let err = val(u, &true).unwrap_err();
-        assert_eq!(err.code, ErrorCode::UNION_MISMATCH);
-        assert_eq!(err.inner_errors.len(), 2);
-    }
-
-    // literal
     #[test]
     fn literal_matching() {
         assert!(val(literal("human"), "human").is_ok());
@@ -2793,809 +1804,74 @@ mod tests {
             ErrorCode::INVALID_LITERAL
         );
 
-        // Numbers compare by value: literal(5i64) matches I64(5) and U64(5)
-        let v_i64 = ZerxValue::from_serialize(&5i64).unwrap();
-        let s: Schema = literal(5i64).into();
-        assert!(s.parse_present(&v_i64, &mut ParseContext::new()).is_ok());
-        assert!(s
-            .parse_present(&ZerxValue::U64(5), &mut ParseContext::new())
-            .is_ok());
-    }
-
-    #[test]
-    fn literal_eq_boundaries() {
-        let two_127: f64 = 2f64.powi(127);
-
-        // Integers compare within one exact class across width and sign.
-        assert!(literal_eq(&ZerxValue::I64(-1), &ZerxValue::I128(-1)));
-        assert!(literal_eq(
-            &ZerxValue::U64(u64::MAX),
-            &ZerxValue::U128(u128::from(u64::MAX))
-        ));
-        assert!(literal_eq(
-            &ZerxValue::I128(i128::MIN),
-            &ZerxValue::I128(i128::MIN)
-        ));
-        assert!(literal_eq(
-            &ZerxValue::U128(u128::MAX),
-            &ZerxValue::U128(u128::MAX)
-        ));
-
-        // Integers and floats are separate classes even at equal magnitude.
-        assert!(!literal_eq(
-            &ZerxValue::I128(i128::MIN),
-            &ZerxValue::F64(-two_127)
-        ));
-        assert!(!literal_eq(
-            &ZerxValue::F64(-two_127),
-            &ZerxValue::I128(i128::MIN)
-        ));
-        assert!(!literal_eq(
-            &ZerxValue::U128(u128::MAX),
-            &ZerxValue::F64(2f64.powi(128))
-        ));
-        assert!(!literal_eq(
-            &ZerxValue::U128(1u128 << 127),
-            &ZerxValue::F64(two_127)
-        ));
-
-        // Signed zero compares equal to itself; integer zero is another class.
-        assert!(literal_eq(&ZerxValue::F64(0.0), &ZerxValue::F64(-0.0)));
-        assert!(!literal_eq(&ZerxValue::I64(0), &ZerxValue::F64(-0.0)));
-        assert!(!literal_eq(&ZerxValue::F64(0.0), &ZerxValue::I64(0)));
-
-        // NaN equals nothing; infinities equal themselves.
-        let nan = ZerxValue::F64(f64::NAN);
-        assert!(!literal_eq(&nan, &nan));
-        let inf = ZerxValue::F64(f64::INFINITY);
-        assert!(literal_eq(&inf, &inf));
-    }
-
-    #[test]
-    fn zerx_value_partial_eq_is_semantic() {
-        assert_eq!(ZerxValue::I64(1), ZerxValue::U64(1));
-        assert_eq!(ZerxValue::I64(-1), ZerxValue::I128(-1));
-        assert_ne!(ZerxValue::I64(1), ZerxValue::F64(1.0));
-
-        let mut a = crate::Map::new();
-        a.insert("a", ZerxValue::I64(1));
-        a.insert("b", ZerxValue::I64(2));
-        let mut b = crate::Map::new();
-        b.insert("b", ZerxValue::U64(2));
-        b.insert("a", ZerxValue::U64(1));
-        assert_eq!(ZerxValue::Object(a.clone()), ZerxValue::Object(b.clone()));
-        // Identity keeps both the representation class and insertion order.
-        assert!(!ZerxValue::Object(a).is_identical(&ZerxValue::Object(b.clone())));
-        assert!(
-            !ZerxValue::Object(b.clone()).is_identical(&ZerxValue::Object(crate::Map::from_iter(
-                [
-                    ("a".to_string(), ZerxValue::U64(1)),
-                    ("b".to_string(), ZerxValue::U64(2)),
-                ]
-            )))
-        );
-    }
-
-    #[test]
-    fn float_literal_discriminator_stays_invalid() {
-        let du = discriminated_union("k", [object([("k", literal(1.0).into())]).into()]);
-        let err = val(du, &serde_json::json!({"k": 1.0})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINATED_UNION);
-    }
-
-    #[test]
-    fn discriminator_integer_widths_dispatch_and_float_inputs_refuse() {
-        fn input(k: ZerxValue) -> ZerxValue {
-            let mut map = crate::Map::new();
-            map.insert("k", k);
-            map.insert("payload", ZerxValue::String("x".to_string()));
-            ZerxValue::Object(map)
-        }
-        let schema: Schema = discriminated_union(
-            "k",
-            [
-                object([("k", literal(-1i64).into()), ("payload", string().into())]).into(),
-                object([
-                    ("k", literal(u64::MAX).into()),
-                    ("payload", string().into()),
-                ])
-                .into(),
-            ],
-        )
-        .into();
-
-        // Integer arguments across widths keep dispatching by lossless keys.
-        for k in [
-            ZerxValue::I64(-1),
-            ZerxValue::I128(-1),
-            ZerxValue::U64(u64::MAX),
-            ZerxValue::U128(u128::from(u64::MAX)),
-        ] {
-            assert!(
-                schema
-                    .parse_present(&input(k.clone()), &mut ParseContext::new())
-                    .is_ok(),
-                "integer discriminator {k:?} must dispatch"
-            );
-        }
-
-        // Integral and fractional floats fail directly at the discriminator
-        // path, before any branch literal validation.
-        for k in [
-            ZerxValue::F64(-1.0),
-            ZerxValue::F64(u64::MAX as f64),
-            ZerxValue::F64(1.5),
-            ZerxValue::F64(f64::NAN),
-        ] {
-            let err = schema
-                .parse_present(&input(k.clone()), &mut ParseContext::new())
-                .unwrap_err();
-            assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT, "{k:?}");
-            assert_eq!(err.path, Vec::<String>::new(), "{k:?}");
-            assert_eq!(err.received.as_deref(), Some("number"), "{k:?}");
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Semantic equality, identity and hash conformance matrices
-    // ------------------------------------------------------------------
-
-    fn map_value(entries: &[(&str, ZerxValue)]) -> ZerxValue {
-        let mut map = crate::Map::new();
-        for (key, value) in entries {
-            map.insert(*key, value.clone());
-        }
-        ZerxValue::Object(map)
-    }
-
-    fn conformance_hash(value: &ZerxValue) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        value.hash(&mut h);
-        h.finish()
-    }
-
-    fn contains_nan(value: &ZerxValue) -> bool {
-        let mut stack = vec![value];
-        while let Some(v) = stack.pop() {
-            match v {
-                ZerxValue::F64(f) if f.is_nan() => return true,
-                ZerxValue::Array(items) => stack.extend(items.iter()),
-                ZerxValue::Object(map) => {
-                    for (_, child) in map.iter() {
-                        stack.push(child);
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    fn zerx_to_json(value: &ZerxValue) -> Option<serde_json::Value> {
-        use serde_json::Value;
-        Some(match value {
-            ZerxValue::Null => Value::Null,
-            ZerxValue::Bool(b) => Value::Bool(*b),
-            ZerxValue::I64(n) => Value::Number((*n).into()),
-            ZerxValue::U64(n) => Value::Number((*n).into()),
-            ZerxValue::I128(n) => Value::Number(i64::try_from(*n).ok()?.into()),
-            ZerxValue::U128(n) => Value::Number(u64::try_from(*n).ok()?.into()),
-            ZerxValue::F64(f) => Value::Number(serde_json::Number::from_f64(*f)?),
-            ZerxValue::String(s) => Value::String(s.clone()),
-            ZerxValue::Bytes(_) => return None,
-            ZerxValue::Array(items) => {
-                Value::Array(items.iter().map(zerx_to_json).collect::<Option<Vec<_>>>()?)
-            }
-            ZerxValue::Object(map) => {
-                let mut object = serde_json::Map::new();
-                for (key, child) in map.iter() {
-                    object.insert(key.to_owned(), zerx_to_json(child)?);
-                }
-                Value::Object(object)
-            }
-        })
-    }
-
-    fn equality_corpus() -> Vec<ZerxValue> {
-        let n53 = 1u64 << 53;
-        let map_ab = map_value(&[
-            ("a", ZerxValue::I64(1)),
-            (
-                "b",
-                ZerxValue::Array(vec![ZerxValue::I64(2), ZerxValue::F64(2.0)]),
-            ),
-        ]);
-        let map_ba = map_value(&[
-            (
-                "b",
-                ZerxValue::Array(vec![ZerxValue::U64(2), ZerxValue::F64(2.0)]),
-            ),
-            ("a", ZerxValue::U64(1)),
-        ]);
-        let nested_order_a = map_value(&[(
-            "outer",
-            map_value(&[
-                (
-                    "x",
-                    ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]),
-                ),
-                ("y", ZerxValue::Bytes(b"ab".to_vec())),
-            ]),
-        )]);
-        let nested_order_b = map_value(&[(
-            "outer",
-            map_value(&[
-                ("y", ZerxValue::Bytes(b"ab".to_vec())),
-                (
-                    "x",
-                    ZerxValue::Array(vec![ZerxValue::U64(1), ZerxValue::U64(2)]),
-                ),
-            ]),
-        )]);
-        let nan_bits_a = ZerxValue::F64(f64::from_bits(0x7ff8_0000_0000_0001));
-        let nan_bits_b = ZerxValue::F64(f64::from_bits(0x7ff8_0000_0000_0002));
-        vec![
-            ZerxValue::Null,
-            ZerxValue::Bool(false),
-            ZerxValue::Bool(true),
-            ZerxValue::I64(0),
-            ZerxValue::I64(1),
-            ZerxValue::I64(-1),
-            ZerxValue::I64(i64::MIN),
-            ZerxValue::I64(i64::MAX),
-            ZerxValue::U64(0),
-            ZerxValue::U64(1),
-            ZerxValue::U64(n53 - 1),
-            ZerxValue::U64(n53),
-            ZerxValue::U64(n53 + 1),
-            ZerxValue::U64(n53 + 2),
-            ZerxValue::U64(u64::MAX),
-            ZerxValue::I128(-1),
-            ZerxValue::I128(1),
-            ZerxValue::I128(i128::MIN),
-            ZerxValue::I128(i128::MAX),
-            ZerxValue::U128(0),
-            ZerxValue::U128(1),
-            ZerxValue::U128(u128::MAX),
-            ZerxValue::F64(0.0),
-            ZerxValue::F64(-0.0),
-            ZerxValue::F64(1.0),
-            ZerxValue::F64(-1.0),
-            ZerxValue::F64(1.5),
-            ZerxValue::F64(2.0),
-            ZerxValue::F64(n53 as f64),
-            ZerxValue::F64((n53 + 2) as f64),
-            ZerxValue::F64(f64::INFINITY),
-            ZerxValue::F64(f64::NEG_INFINITY),
-            ZerxValue::F64(f64::NAN),
-            nan_bits_a,
-            nan_bits_b,
-            ZerxValue::F64(f64::from_bits(1)),
-            ZerxValue::String(String::new()),
-            ZerxValue::String("a".to_string()),
-            ZerxValue::String("1".to_string()),
-            ZerxValue::Bytes(Vec::new()),
-            ZerxValue::Bytes(vec![1]),
-            ZerxValue::Bytes(b"a".to_vec()),
-            ZerxValue::Bytes(b"1".to_vec()),
-            ZerxValue::Array(Vec::new()),
-            ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]),
-            ZerxValue::Array(vec![ZerxValue::I64(2), ZerxValue::I64(1)]),
-            ZerxValue::Array(vec![ZerxValue::U64(1), ZerxValue::U64(2)]),
-            ZerxValue::Array(vec![ZerxValue::F64(1.0), ZerxValue::I64(2)]),
-            ZerxValue::Array(vec![
-                ZerxValue::Array(vec![ZerxValue::I64(1)]),
-                ZerxValue::Array(vec![ZerxValue::Null]),
-            ]),
-            ZerxValue::Array(vec![ZerxValue::F64(f64::NAN)]),
-            map_value(&[]),
-            map_ab,
-            map_ba,
-            nested_order_a,
-            nested_order_b,
-            map_value(&[("n", ZerxValue::Array(vec![ZerxValue::F64(f64::NAN)]))]),
-        ]
-    }
-
-    #[test]
-    fn semantic_equality_hash_and_identity_conformance_matrix() {
-        let corpus = equality_corpus();
-        let n = corpus.len();
-        let hashes: Vec<u64> = corpus.iter().map(conformance_hash).collect();
-        let mut matrix = vec![vec![false; n]; n];
-
-        for i in 0..n {
-            for j in 0..n {
-                let eq = corpus[i] == corpus[j];
-                matrix[i][j] = eq;
-                // Symmetry and agreement with the literal equality consumer.
-                assert_eq!(eq, corpus[j] == corpus[i], "symmetry {i}/{j}");
-                assert_eq!(eq, literal_eq(&corpus[i], &corpus[j]), "literal {i}/{j}");
-                if eq {
-                    assert_eq!(hashes[i], hashes[j], "equal implies equal hash {i}/{j}");
-                }
-                // Reflexivity holds except where a NaN is nested anywhere.
-                if i == j {
-                    assert_eq!(
-                        eq,
-                        !contains_nan(&corpus[i]),
-                        "reflexivity {i}: {:?}",
-                        corpus[i]
-                    );
-                }
-            }
-        }
-
-        // Transitivity where applicable.
-        for i in 0..n {
-            for j in 0..n {
-                if !matrix[i][j] {
-                    continue;
-                }
-                for (k, (&ik, &jk)) in matrix[i].iter().zip(matrix[j].iter()).enumerate() {
-                    if jk {
-                        assert!(ik, "transitivity {i}/{j}/{k}");
-                    }
-                }
-            }
-        }
-
-        // Native literals agree with semantic equality for every pair.
-        for i in 0..n {
-            let schema: Schema = literal(corpus[i].clone()).into();
-            for j in 0..n {
-                let ok = schema
-                    .parse_present(&corpus[j], &mut ParseContext::new())
-                    .is_ok();
-                assert_eq!(ok, matrix[i][j], "literal schema {i} vs {j}");
-            }
-        }
-
-        // Uniqueness agrees with semantic equality for every pair; NaN is never
-        // a duplicate because it is never equal.
-        let unique_schema: Schema = array(crate::any()).unique_items().into();
-        for i in 0..n {
-            for j in 0..n {
-                let items = ZerxValue::Array(vec![corpus[i].clone(), corpus[j].clone()]);
-                let ok = unique_schema
-                    .parse_present(&items, &mut ParseContext::new())
-                    .is_ok();
-                assert_eq!(ok, !matrix[i][j], "uniqueness {i}/{j}");
-            }
-        }
-
-        // Imported const/enum membership is limited to JSON-representable
-        // constants (no bytes, non-finite floats or out-of-range wide integers)
-        // and agrees with semantic equality for all inputs.
-        for i in 0..n {
-            let Some(json_value) = zerx_to_json(&corpus[i]) else {
-                continue;
-            };
-            let const_schema =
-                crate::from_json_schema(&serde_json::json!({"const": json_value.clone()})).unwrap();
-            let enum_schema =
-                crate::from_json_schema(&serde_json::json!({"enum": [json_value]})).unwrap();
-            for j in 0..n {
-                let expected = matrix[i][j];
-                let const_ok = const_schema
-                    .parse_present(&corpus[j], &mut ParseContext::new())
-                    .is_ok();
-                assert_eq!(const_ok, expected, "imported const {i}/{j}");
-                let enum_ok = enum_schema
-                    .parse_present(&corpus[j], &mut ParseContext::new())
-                    .is_ok();
-                assert_eq!(enum_ok, expected, "imported enum {i}/{j}");
-            }
-        }
-    }
-
-    #[test]
-    fn identity_distinguishes_variants_bits_and_order_recursively() {
-        // Exact variant/class.
-        assert!(!ZerxValue::I64(1).is_identical(&ZerxValue::U64(1)));
-        assert!(!ZerxValue::I64(1).is_identical(&ZerxValue::I128(1)));
-        assert!(!ZerxValue::I64(1).is_identical(&ZerxValue::F64(1.0)));
-        assert!(!ZerxValue::Null.is_identical(&ZerxValue::Bool(false)));
-
-        // Float bits: signed zeros differ; same-bit NaNs are identical even
-        // though they are not semantically equal; distinct NaN bits differ.
-        assert!(!ZerxValue::F64(0.0).is_identical(&ZerxValue::F64(-0.0)));
-        let nan_a = ZerxValue::F64(f64::from_bits(0x7ff8_0000_0000_0001));
-        let nan_b = ZerxValue::F64(f64::from_bits(0x7ff8_0000_0000_0002));
-        assert!(nan_a.is_identical(&nan_a));
-        assert!(!nan_a.is_identical(&nan_b));
-        assert_ne!(nan_a, nan_a);
-
-        // Object insertion order is representation, not semantics.
-        let ab = map_value(&[("a", ZerxValue::I64(1)), ("b", ZerxValue::U64(2))]);
-        let ba = map_value(&[("b", ZerxValue::U64(2)), ("a", ZerxValue::I64(1))]);
-        assert_eq!(ab, ba);
-        assert!(!ab.is_identical(&ba));
-
-        // Recursive nested identity: variant width, ordered entries and
-        // same-bit NaN acceptance propagate through containers.
-        let nested = map_value(&[
-            (
-                "x",
-                ZerxValue::Array(vec![ZerxValue::I64(1), nan_a.clone()]),
-            ),
-            ("y", ab.clone()),
-        ]);
-        let same = map_value(&[
-            (
-                "x",
-                ZerxValue::Array(vec![ZerxValue::I64(1), nan_a.clone()]),
-            ),
-            ("y", ab.clone()),
-        ]);
-        let width = map_value(&[
-            (
-                "x",
-                ZerxValue::Array(vec![ZerxValue::U64(1), nan_a.clone()]),
-            ),
-            ("y", ab.clone()),
-        ]);
-        let nan_bits = map_value(&[
-            ("x", ZerxValue::Array(vec![ZerxValue::I64(1), nan_b])),
-            ("y", ab.clone()),
-        ]);
-        let reordered_inner = map_value(&[
-            ("x", ZerxValue::Array(vec![ZerxValue::I64(1), nan_a])),
-            ("y", ba.clone()),
-        ]);
-        assert!(nested.is_identical(&same));
-        assert!(!nested.is_identical(&width));
-        assert!(!nested.is_identical(&nan_bits));
-        assert!(!nested.is_identical(&reordered_inner));
-        // The nested NaNs also make these semantically unequal to themselves'
-        // integer-width and reordered variants.
-        assert_ne!(nested, width);
-        assert_ne!(nested, reordered_inner);
-
-        // Without a NaN, the same shapes are semantically equal across integer
-        // width and object order while identity still separates them.
-        let semantic_a = map_value(&[
-            (
-                "x",
-                ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::F64(1.5)]),
-            ),
-            ("y", ab.clone()),
-        ]);
-        let semantic_width = map_value(&[
-            (
-                "x",
-                ZerxValue::Array(vec![ZerxValue::U64(1), ZerxValue::F64(1.5)]),
-            ),
-            ("y", ab),
-        ]);
-        let semantic_reordered = map_value(&[
-            ("y", ba),
-            (
-                "x",
-                ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::F64(1.5)]),
-            ),
-        ]);
-        assert_eq!(semantic_a, semantic_width);
-        assert_eq!(semantic_a, semantic_reordered);
-        assert!(!semantic_a.is_identical(&semantic_width));
-        assert!(!semantic_a.is_identical(&semantic_reordered));
-
-        // Bytes and arrays/strings stay distinct representations.
-        assert!(!ZerxValue::Bytes(b"a".to_vec()).is_identical(&ZerxValue::String("a".into())));
-        assert!(!ZerxValue::Bytes(vec![1]).is_identical(&ZerxValue::Array(vec![ZerxValue::I64(1)])));
-    }
-
-    #[test]
-    fn forced_hash_collisions_still_decide_duplicates_by_equality() {
-        // Every item lands in bucket 0: duplicate decisions must come from
-        // semantic equality alone, keeping the earliest-later/earliest-earlier
-        // pair rule.
-        let items = vec![ZerxValue::I64(1), ZerxValue::F64(1.0), ZerxValue::U64(1)];
-        assert_eq!(first_duplicate_with(&items, |_| 0), Some((0, 2)));
-
-        let items = vec![
-            ZerxValue::I64(1),
-            ZerxValue::U64(1),
-            ZerxValue::I64(2),
-            ZerxValue::U128(2),
-        ];
-        assert_eq!(first_duplicate_with(&items, |_| 0), Some((0, 1)));
-
-        let items = vec![
-            ZerxValue::I64(1),
-            ZerxValue::F64(f64::NAN),
-            ZerxValue::F64(f64::NAN),
-            ZerxValue::I128(1),
-        ];
-        assert_eq!(first_duplicate_with(&items, |_| 0), Some((0, 3)));
-
-        let items = vec![ZerxValue::F64(f64::NAN), ZerxValue::F64(f64::NAN)];
-        assert_eq!(first_duplicate_with(&items, |_| 0), None);
-
-        let items = vec![
-            ZerxValue::F64(0.0),
-            ZerxValue::F64(1.0),
-            ZerxValue::F64(-0.0),
-        ];
-        assert_eq!(first_duplicate_with(&items, |_| 0), Some((0, 2)));
-
-        // Object key order is irrelevant to the duplicate decision.
-        let ab = map_value(&[("a", ZerxValue::I64(1)), ("b", ZerxValue::I64(2))]);
-        let ba = map_value(&[("b", ZerxValue::U64(2)), ("a", ZerxValue::U64(1))]);
-        assert_eq!(first_duplicate_with(&[ab, ba], |_| 0), Some((0, 1)));
-    }
-
-    // discriminated_union happy path
-    #[test]
-    fn discriminated_union_happy_path() {
-        let du = discriminated_union(
-            "kind",
-            [
-                object([
-                    ("kind", literal("human").into()),
-                    ("session", string().into()),
-                ])
-                .into(),
-                object([("kind", literal("tool").into()), ("tool", string().into())]).into(),
-            ],
-        );
-
-        use serde_json::json;
-        assert!(val(du.clone(), &json!({"kind": "human", "session": "s"})).is_ok());
-        assert!(val(du.clone(), &json!({"kind": "tool", "tool": "t"})).is_ok());
-
-        let err = val(du.clone(), &json!({"kind": "other"})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT);
-
-        let err2 = val(du.clone(), &json!({"session": "s"})).unwrap_err();
-        assert_eq!(err2.code, ErrorCode::INVALID_DISCRIMINANT);
-
-        let err3 = val(du.clone(), &7i32).unwrap_err();
-        assert_eq!(err3.code, ErrorCode::TYPE_MISMATCH);
-
-        // Field error inside matched variant propagates with path
-        let err4 = val(du, &json!({"kind": "human", "session": 7})).unwrap_err();
-        assert_eq!(err4.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err4.path, vec!["session"]);
-    }
-
-    // discriminated_union config error (deferred to validation)
-    #[test]
-    fn discriminated_union_config_errors() {
-        // (a) variant not an object
-        let du_a = discriminated_union("kind", [number().into()]);
+        // Numeric literals compare semantically across compatible integer widths.
+        let compiled = compile(literal(5i64));
+        assert!(compiled.check(&ZerxValue::I64(5)).is_ok());
+        assert!(compiled.check(&ZerxValue::U64(5)).is_ok());
         assert_eq!(
-            val(du_a.clone(), &7i32).unwrap_err().code,
-            ErrorCode::INVALID_DISCRIMINATED_UNION
-        );
-        assert_eq!(
-            val(du_a, &serde_json::json!({"kind": "x"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::INVALID_DISCRIMINATED_UNION
-        );
-
-        // (b) discriminator field not a literal
-        let du_b = discriminated_union("kind", [object([("kind", string().into())]).into()]);
-        assert_eq!(
-            val(du_b, &serde_json::json!({"kind": "x"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::INVALID_DISCRIMINATED_UNION
-        );
-
-        // (c) discriminator optional
-        let du_c = discriminated_union(
-            "kind",
-            [object([("kind", literal("human").optional().into())]).into()],
-        );
-        assert_eq!(
-            val(du_c, &serde_json::json!({"kind": "human"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::INVALID_DISCRIMINATED_UNION
-        );
-
-        // (c2) discriminator with default
-        let du_c2 = discriminated_union(
-            "kind",
-            [object([("kind", literal("human").default("human").into())]).into()],
-        );
-        assert_eq!(
-            val(du_c2, &serde_json::json!({"kind": "human"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::INVALID_DISCRIMINATED_UNION
-        );
-
-        // (c3) discriminator nullable
-        let du_c3 = discriminated_union(
-            "kind",
-            [object([("kind", literal("human").nullable().into())]).into()],
-        );
-        assert_eq!(
-            val(du_c3, &serde_json::json!({"kind": "human"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::INVALID_DISCRIMINATED_UNION
-        );
-
-        // (d) duplicate discriminator value
-        let du_d = discriminated_union(
-            "kind",
-            [
-                object([("kind", literal("human").into())]).into(),
-                object([("kind", literal("human").into())]).into(),
-            ],
-        );
-        assert_eq!(
-            val(du_d, &serde_json::json!({"kind": "human"}))
-                .unwrap_err()
-                .code,
-            ErrorCode::INVALID_DISCRIMINATED_UNION
-        );
-
-        // Non-object input against mis-configured DU → INVALID_DISCRIMINATED_UNION, not TYPE_MISMATCH
-        let du_e = discriminated_union("kind", [number().into()]);
-        assert_eq!(
-            val(du_e, &7i32).unwrap_err().code,
-            ErrorCode::INVALID_DISCRIMINATED_UNION
+            compiled.check(&ZerxValue::U64(6)).unwrap_err().code,
+            ErrorCode::INVALID_LITERAL
         );
     }
 
-    // nesting and composition with deep path
     #[test]
-    fn nesting_and_composition() {
-        use serde_json::json;
+    fn object_field_error_path() {
+        #[derive(serde::Serialize)]
+        struct AgeInput {
+            age: &'static str,
+        }
 
-        let schema = object([
-            ("tags", array(string()).max(2).into()),
-            ("pair", tuple([number().into(), number().into()]).into()),
-            ("meta", record(number()).into()),
-        ])
-        .strip();
+        let o = object([("age", s(number()))]);
+        let err = val(o, &AgeInput { age: "x" }).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
+        assert_eq!(err.path, vec!["age"]);
 
-        let ok = val(
-            schema.clone(),
-            &json!({
-                "tags": ["a", "b"],
-                "pair": [1, 2],
-                "meta": {"x": 1},
-                "extra": "dropped"
-            }),
-        )
-        .unwrap();
-        assert!(ok.as_object().unwrap().get("extra").is_none());
-
-        // Deep error path: pair[1] is wrong type
-        let err = val(
-            schema,
-            &json!({
-                "tags": ["a", "b"],
-                "pair": [1, "x"],
-                "meta": {"x": 1}
-            }),
+        #[derive(serde::Serialize)]
+        struct Nested {
+            user: AgeInput,
+        }
+        let nested = object([("user", s(object([("age", s(number()))])))]);
+        let err2 = val(
+            nested,
+            &Nested {
+                user: AgeInput { age: "x" },
+            },
         )
         .unwrap_err();
-        assert_eq!(err.path, vec!["pair", "1"]);
+        assert_eq!(err2.path, vec!["user", "age"]);
     }
 
-    // SchemaKind dispatch + Debug for new variants
-    #[test]
-    fn schema_kind_debug_t2() {
-        let cases: &[(&str, Schema)] = &[
-            ("Object", object([("a", number().into())]).into()),
-            ("Array", array(number()).into()),
-            ("Record", record(number()).into()),
-            ("Tuple", tuple([number().into()]).into()),
-            ("Union", union([number().into()]).into()),
-            (
-                "DiscriminatedUnion",
-                discriminated_union("k", [object([("k", literal("v").into())]).into()]).into(),
-            ),
-            ("Literal", literal("x").into()),
-        ];
-        for (expected, s) in cases {
-            let debug = format!("{:?}", s);
-            assert!(debug.contains(expected), "expected {expected} in: {debug}");
-        }
-    }
-
-    // depth guard composes with containers
-    #[test]
-    fn depth_guard_with_containers() {
-        use crate::schema::{ParseContext, MAX_PARSE_DEPTH};
-
-        // array(array(array(...))) 101 deep exceeds limit
-        let mut s: Schema = array(number()).into();
-        for _ in 0..MAX_PARSE_DEPTH {
-            let prev = s.clone();
-            s = array(prev).into();
-        }
-        // Build a deeply nested array value
-        let mut v = serde_json::json!([]);
-        for _ in 0..MAX_PARSE_DEPTH {
-            v = serde_json::json!([v]);
-        }
-        let err = s.validate(&v).unwrap_err();
-        assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
-
-        // Same context not poisoned
-        let mut ctx = ParseContext::new();
-        let shallow: Schema = array(number()).into();
-        assert!(shallow
-            .parse_present(&ZerxValue::Array(vec![ZerxValue::I64(1)]), &mut ctx)
-            .is_ok());
-    }
-
-    // clone immutability with object modes
-    #[test]
-    fn clone_immutability_object_mode() {
-        let base = object([("a", number().into())]);
-        let passthrough: Schema = base.clone().passthrough().into();
-        let strict: Schema = Schema::from(base);
-
-        // passthrough accepts unknown keys
-        #[derive(serde::Serialize)]
-        struct WithExtra {
-            a: i64,
-            x: i64,
-        }
-        assert!(passthrough.validate(&WithExtra { a: 1, x: 2 }).is_ok());
-        // strict rejects them
-        assert_eq!(
-            strict.validate(&WithExtra { a: 1, x: 2 }).unwrap_err().code,
-            ErrorCode::UNKNOWN_PROPERTY
-        );
-    }
-
-    // ---------------------------------------------------------------------------
-    // Object utilities
-    // ---------------------------------------------------------------------------
-
-    // partial makes required fields optional
     #[test]
     fn partial_makes_required_optional() {
-        use serde_json::json;
-        let s = object([("a", number().into()), ("b", string().into())]).partial();
-        // all fields missing → Ok with empty output
+        let s = object([("a", s(number())), ("b", s(string()))]).partial();
         let ok = val(s.clone(), &json!({})).unwrap();
         assert!(ok.as_object().unwrap().is_empty());
-        // one field present, one absent → Ok with only the present one
         let ok2 = val(s, &json!({"a": 1})).unwrap();
         let m = ok2.as_object().unwrap();
         assert!(m.get("a").is_some());
         assert!(m.get("b").is_none());
     }
 
-    // partial still validates present fields
     #[test]
     fn partial_validates_present_fields() {
-        use serde_json::json;
-        let s = object([("a", number().into()), ("b", string().into())]).partial();
+        let s = object([("a", s(number())), ("b", s(string()))]).partial();
         let err = val(s, &json!({"a": "x"})).unwrap_err();
         assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
         assert_eq!(err.path, vec!["a"]);
     }
 
-    // partial preserves default precedence (contract-aligned)
     #[test]
     fn partial_preserves_default_precedence() {
-        use serde_json::json;
-        let s = object([("a", number().default(5i64).into()), ("b", number().into())]).partial();
-        // a has a default → applied; b is plain required → omitted under partial
+        let s = object([("a", s(number().default(5i64))), ("b", s(number()))]).partial();
         let ok = val(s, &json!({})).unwrap();
         let m = ok.as_object().unwrap();
         assert_eq!(m.get("a").and_then(|v| v.as_i64()), Some(5));
         assert!(m.get("b").is_none());
     }
 
-    // extend adds a required field
     #[test]
     fn extend_adds_required_field() {
-        use serde_json::json;
-        let s = object([("a", number().into())]).extend([("b", string().into())]);
+        let s = object([("a", s(number()))]).extend([("b", s(string()))]);
         let err = val(s.clone(), &json!({"a": 1})).unwrap_err();
         assert_eq!(err.code, ErrorCode::REQUIRED);
         assert_eq!(err.path, vec!["b"]);
@@ -3605,24 +1881,20 @@ mod tests {
         assert!(m.get("b").is_some());
     }
 
-    // extend overwrites a duplicate key in place
     #[test]
     fn extend_overwrites_duplicate_key() {
-        use serde_json::json;
-        let s = object([("a", number().into())]).extend([("a", string().into())]);
+        let s = object([("a", s(number()))]).extend([("a", s(string()))]);
         assert!(val(s.clone(), &json!({"a": "x"})).is_ok());
         let err = val(s, &json!({"a": 1})).unwrap_err();
         assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
         assert_eq!(err.path, vec!["a"]);
     }
 
-    // extend preserves mode
     #[test]
     fn extend_preserves_mode() {
-        use serde_json::json;
-        let s = object([("a", number().into())])
+        let s = object([("a", s(number()))])
             .strip()
-            .extend([("b", string().into())]);
+            .extend([("b", s(string()))]);
         let ok = val(s, &json!({"a": 1, "b": "x", "extra": 9})).unwrap();
         let m = ok.as_object().unwrap();
         assert!(m.get("extra").is_none());
@@ -3630,91 +1902,48 @@ mod tests {
         assert!(m.get("b").is_some());
     }
 
-    // omit removes a field; strict makes it unknown
     #[test]
     fn omit_removes_field() {
-        use serde_json::json;
-        let s = object([("a", number().into()), ("id", string().into())]).omit(["id"]);
+        let s = object([("a", s(number())), ("id", s(string()))]).omit(["id"]);
         let ok = val(s.clone(), &json!({"a": 1})).unwrap();
         assert!(ok.as_object().unwrap().get("a").is_some());
         let err = val(s.clone(), &json!({"a": 1, "id": "x"})).unwrap_err();
         assert_eq!(err.code, ErrorCode::UNKNOWN_PROPERTY);
         assert_eq!(err.path, vec!["id"]);
-        // omitting an absent key is a no-op
         let s2 = s.omit(["nope"]);
         assert!(val(s2, &json!({"a": 1})).is_ok());
     }
 
-    // omit_read_only / omit_write_only remove by modifier
     #[test]
     fn omit_read_only_write_only() {
-        use serde_json::json;
-        // read_only
-        let s_ro =
-            object([("a", number().into()), ("ro", string().read_only().into())]).omit_read_only();
+        let s_ro = object([("a", s(number())), ("ro", s(string().read_only()))]).omit_read_only();
         assert!(val(s_ro.clone(), &json!({"a": 1})).is_ok());
         let err = val(s_ro, &json!({"a": 1, "ro": "x"})).unwrap_err();
         assert_eq!(err.code, ErrorCode::UNKNOWN_PROPERTY);
         assert_eq!(err.path, vec!["ro"]);
-        // write_only
-        let s_wo = object([("a", number().into()), ("wo", string().write_only().into())])
-            .omit_write_only();
+
+        let s_wo = object([("a", s(number())), ("wo", s(string().write_only()))]).omit_write_only();
         assert!(val(s_wo.clone(), &json!({"a": 1})).is_ok());
         let err2 = val(s_wo, &json!({"a": 1, "wo": "x"})).unwrap_err();
         assert_eq!(err2.code, ErrorCode::UNKNOWN_PROPERTY);
         assert_eq!(err2.path, vec!["wo"]);
     }
 
-    // strip_only drops an unknown key silently in strict
-    #[test]
-    fn strip_only_drops_unknown_key() {
-        use serde_json::json;
-        let s = object([("a", number().into())]).strip_only(["junk"]);
-        let ok = val(s.clone(), &json!({"a": 1, "junk": true})).unwrap();
-        assert!(ok.as_object().unwrap().get("junk").is_none());
-        let err = val(s, &json!({"a": 1, "other": 1})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::UNKNOWN_PROPERTY);
-        assert_eq!(err.path, vec!["other"]);
-    }
-
-    // strip_only re-defaults a stripped defaulted field
-    #[test]
-    fn strip_only_redefaults_stripped_field() {
-        use serde_json::json;
-        let s = object([("a", number().default(5i64).into())]).strip_only(["a"]);
-        let ok = val(s, &json!({"a": 99})).unwrap();
-        let m = ok.as_object().unwrap();
-        assert_eq!(m.get("a").and_then(|v| v.as_i64()), Some(5));
-    }
-
-    // strip_only starves a stripped required field
-    #[test]
-    fn strip_only_starves_required_field() {
-        use serde_json::json;
-        let s = object([("a", number().into())]).strip_only(["a"]);
-        let err = val(s, &json!({"a": 1})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::REQUIRED);
-        assert_eq!(err.path, vec!["a"]);
-    }
-
-    // strip_read_only / strip_write_only drops modifier-tagged field from input
     #[test]
     fn strip_read_only_write_only() {
-        use serde_json::json;
-        // read_only
         let s_ro = object([
-            ("a", number().into()),
-            ("ro", string().read_only().optional().into()),
+            ("a", s(number())),
+            ("ro", s(string().read_only().optional())),
         ])
         .strip_read_only();
         let ok = val(s_ro, &json!({"a": 1, "ro": "x"})).unwrap();
         let m = ok.as_object().unwrap();
         assert!(m.get("ro").is_none());
         assert!(m.get("a").is_some());
-        // write_only
+
         let s_wo = object([
-            ("a", number().into()),
-            ("wo", string().write_only().optional().into()),
+            ("a", s(number())),
+            ("wo", s(string().write_only().optional())),
         ])
         .strip_write_only();
         let ok2 = val(s_wo, &json!({"a": 1, "wo": "x"})).unwrap();
@@ -3723,19 +1952,16 @@ mod tests {
         assert!(m2.get("a").is_some());
     }
 
-    // omit_read_only then strip_read_only does NOT auto-strip
     #[test]
     fn omit_read_only_then_strip_read_only_no_auto_strip() {
-        use serde_json::json;
-        // ro removed from shape by omit_read_only → strip_read_only has nothing to strip
-        let s = object([("a", number().into()), ("ro", string().read_only().into())])
+        let schema = object([("a", s(number())), ("ro", s(string().read_only()))])
             .omit_read_only()
             .strip_read_only();
-        let err = val(s, &json!({"a": 1, "ro": "x"})).unwrap_err();
+        let err = val(schema, &json!({"a": 1, "ro": "x"})).unwrap_err();
         assert_eq!(err.code, ErrorCode::UNKNOWN_PROPERTY);
         assert_eq!(err.path, vec!["ro"]);
-        // explicit escape hatch: strip_only names the key directly
-        let s2 = object([("a", number().into()), ("ro", string().read_only().into())])
+
+        let s2 = object([("a", s(number())), ("ro", s(string().read_only()))])
             .omit_read_only()
             .strip_only(["ro"]);
         let ok = val(s2, &json!({"a": 1, "ro": "x"})).unwrap();
@@ -3743,486 +1969,445 @@ mod tests {
         assert!(ok.as_object().unwrap().get("a").is_some());
     }
 
-    // clone immutability
-    #[test]
-    fn clone_immutability_partial() {
-        use serde_json::json;
-        let base = object([("a", number().into())]);
-        // clone().partial() → Ok on empty input
-        assert!(val(base.clone().partial(), &json!({})).is_ok());
-        // original → Err(REQUIRED) on empty input
-        let err = val(base, &json!({})).unwrap_err();
-        assert_eq!(err.code, ErrorCode::REQUIRED);
-    }
-
-    // composition
     #[test]
     fn object_utility_composition() {
-        use serde_json::json;
-        // omit + extend + strip
-        let s = object([("a", number().into()), ("id", string().into())])
+        let schema = object([("a", s(number())), ("id", s(string()))])
             .omit(["id"])
-            .extend([("b", string().into())])
+            .extend([("b", s(string()))])
             .strip();
-        let ok = val(s, &json!({"a": 1, "b": "x", "id": "ignored", "extra": 7})).unwrap();
+        let ok = val(
+            schema,
+            &json!({"a": 1, "b": "x", "id": "ignored", "extra": 7}),
+        )
+        .unwrap();
         let m = ok.as_object().unwrap();
         assert!(m.get("a").is_some());
         assert!(m.get("b").is_some());
         assert!(m.get("id").is_none());
         assert!(m.get("extra").is_none());
 
-        // deep field error path is preserved under partial
-        let s2 = object([("inner", object([("n", number().into())]).into())]).partial();
+        let s2 = object([("inner", s(object([("n", s(number()))])))]).partial();
         let err = val(s2, &json!({"inner": {"n": "x"}})).unwrap_err();
         assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
         assert_eq!(err.path, vec!["inner", "n"]);
     }
 
     // -----------------------------------------------------------------------
-    // Special types
+    // H1/H2/H3/H4/R5 restored validator, builder, unique and discriminator
+    // matrix rows
     // -----------------------------------------------------------------------
 
-    // Local Blob helper: Serialize calls serialize_bytes (replicates value.rs test helper).
-    struct Blob(Vec<u8>);
-    impl serde::Serialize for Blob {
-        fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
-            ser.serialize_bytes(&self.0)
+    fn obj(entries: Vec<(&str, ZerxValue)>) -> ZerxValue {
+        let mut map = crate::Map::new();
+        for (k, v) in entries {
+            map.insert(k, v);
         }
+        ZerxValue::Object(map)
     }
 
-    // buffer accepts native bytes
-    #[test]
-    fn buffer_accepts_bytes() {
-        let ok = val(buffer(), &Blob(vec![1, 2, 3])).unwrap();
-        assert!(
-            ok.is_identical(&ZerxValue::Bytes(vec![1, 2, 3])),
-            "expected identical representation"
-        );
+    fn uniq(items: Vec<ZerxValue>) -> Result<(), ZerxError> {
+        compile(array(crate::any()).unique_items()).check(&ZerxValue::Array(items))
     }
 
-    // buffer rejects non-bytes (no coercion)
-    #[test]
-    fn buffer_rejects_non_bytes() {
-        // A plain Vec<u8> is NOT emitted via serialize_bytes → becomes Array
-        let err = val(buffer(), &vec![1u8, 2, 3]).unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err.expected.as_deref(), Some("buffer"));
-        assert_eq!(err.received.as_deref(), Some("array"));
-
-        let err2 = val(buffer(), "hi").unwrap_err();
-        assert_eq!(err2.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err2.received.as_deref(), Some("string"));
-
-        let err3 = val(buffer(), &7i32).unwrap_err();
-        assert_eq!(err3.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err3.received.as_deref(), Some("number"));
-    }
-
-    // buffer().mime(...) stores MIME on the modifier
-    #[test]
-    fn buffer_mime_stores_modifier() {
-        let b = buffer().mime("image/png");
-        assert_eq!(b.0.modifiers.mime.as_deref(), Some("image/png"));
-        // Still validates Ok
-        assert!(val(b, &Blob(vec![0])).is_ok());
-        // mime and mime_format write the same field
-        let b2 = buffer().mime_format("image/png");
-        assert_eq!(b2.0.modifiers.mime.as_deref(), Some("image/png"));
-    }
-
-    // uri happy + sad paths
-    #[test]
-    fn uri_happy_and_sad() {
-        assert!(val(uri(), "https://example.com").is_ok());
-        assert!(val(uri(), "mailto:a@b.co").is_ok());
-        assert!(val(uri(), "urn:isbn:123").is_ok());
-
-        // Malformed URI strings → INVALID_URI
-        let sad_cases = &["not a uri", "://nohost", ":path"];
-        for s in sad_cases {
-            let err = val(uri(), *s).unwrap_err();
-            assert_eq!(
-                err.code,
-                ErrorCode::INVALID_URI,
-                "expected INVALID_URI for {:?}",
-                s
-            );
-            assert_eq!(err.expected.as_deref(), Some("uri"));
+    fn deep_value(depth: usize, leaf: ZerxValue) -> ZerxValue {
+        let mut value = leaf;
+        for _ in 0..depth {
+            value = ZerxValue::Array(vec![value]);
         }
-
-        // Non-string → TYPE_MISMATCH
-        let err_num = val(uri(), &7i32).unwrap_err();
-        assert_eq!(err_num.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err_num.expected.as_deref(), Some("uri"));
-    }
-
-    // url happy + sad paths
-    #[test]
-    fn url_happy_and_sad() {
-        assert!(val(url(), "http://example.com").is_ok());
-        assert!(val(url(), "https://example.com:8080/path?q=1#frag").is_ok());
-        assert!(val(url(), "http://localhost").is_ok());
-
-        let sad_cases: &[&str] = &[
-            "ftp://example.com",        // wrong scheme
-            "http://exa..mple.com",     // consecutive dots
-            "http://nodot",             // no dot and not localhost
-            "http://example.com:99999", // port out of range
-        ];
-        for s in sad_cases {
-            let err = val(url(), *s).unwrap_err();
-            assert_eq!(
-                err.code,
-                ErrorCode::INVALID_URL,
-                "expected INVALID_URL for {:?}",
-                s
-            );
-            assert_eq!(err.expected.as_deref(), Some("url"));
-        }
-
-        // Non-string → TYPE_MISMATCH
-        let err_bool = val(url(), &true).unwrap_err();
-        assert_eq!(err_bool.code, ErrorCode::TYPE_MISMATCH);
-        assert_eq!(err_bool.expected.as_deref(), Some("url"));
-    }
-
-    // json accepts any serde-bridgeable value, identity parse
-    #[test]
-    fn json_accepts_anything() {
-        assert!(
-            val(json(), &7i32)
-                .unwrap()
-                .is_identical(&ZerxValue::from_serialize(&7i32).unwrap()),
-            "expected identical representation"
-        );
-        assert!(
-            val(json(), "hi")
-                .unwrap()
-                .is_identical(&ZerxValue::from_serialize("hi").unwrap()),
-            "expected identical representation"
-        );
-        assert!(
-            val(json(), &true)
-                .unwrap()
-                .is_identical(&ZerxValue::from_serialize(&true).unwrap()),
-            "expected identical representation"
-        );
-        assert!(
-            val(json(), &())
-                .unwrap()
-                .is_identical(&ZerxValue::from_serialize(&()).unwrap()),
-            "expected identical representation"
-        );
-        assert!(
-            val(json(), &vec![1i64, 2, 3])
-                .unwrap()
-                .is_identical(&ZerxValue::from_serialize(&vec![1i64, 2, 3]).unwrap()),
-            "expected identical representation"
-        );
-        // Bytes (via Blob) also accepted
-        let b_ok = val(json(), &Blob(vec![9, 8])).unwrap();
-        assert!(
-            b_ok.is_identical(&ZerxValue::Bytes(vec![9, 8])),
-            "expected identical representation"
-        );
-    }
-
-    // jsonschema accepts objects only; the kind's own check is the export
-    // form's meaning.
-    #[test]
-    fn jsonschema_accepts_only_objects() {
-        use serde_json::json;
-        let schema_obj = json!({"type": "string"});
-        assert!(
-            val(jsonschema(), &schema_obj)
-                .unwrap()
-                .is_identical(&ZerxValue::from_serialize(&schema_obj).unwrap()),
-            "expected identical representation"
-        );
-        assert!(val(jsonschema(), &json!({})).is_ok());
-        for bad in [json!(5), json!("x"), json!([]), json!(true)] {
-            let err = val(jsonschema(), &bad).unwrap_err();
-            assert_eq!(err.code, ErrorCode::TYPE_MISMATCH, "input {bad}");
-            assert_eq!(err.expected.as_deref(), Some("object"));
-        }
+        value
     }
 
     #[test]
-    fn one_of_matches_exactly_once() {
-        let s = one_of([string().into(), number().into()]);
-        assert!(
-            s.validate(&"x")
-                .unwrap()
-                .is_identical(&ZerxValue::String("x".to_string())),
-            "expected identical representation"
-        );
-        assert!(s.validate(&9i64).is_ok());
-
-        // zero matches: the never-accepting case keeps the union code
-        assert_eq!(
-            s.validate(&true).unwrap_err().code,
-            ErrorCode::UNION_MISMATCH
-        );
-
-        // two matches: number and integer both accept 1
-        let two = one_of([number().into(), number().int().into()]);
-        let err = two.validate(&1i64).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ONE_OF_AMBIGUOUS);
-        assert_eq!(err.expected.as_deref(), Some("exactly one oneOf variant"));
-        assert!(two.validate(&1.5f64).is_ok());
-
-        // the winning variant's output is returned
-        let strip_variant = one_of([
-            object([("a", string().into())]).strip().into(),
-            boolean().into(),
-        ]);
-        let out = strip_variant
-            .validate(&serde_json::json!({"a": "x", "extra": 1}))
-            .unwrap();
-        assert_eq!(out.as_object().unwrap().len(), 1);
-        assert!(out.as_object().unwrap().get("extra").is_none());
-    }
-
-    // negative compile-guarantee is covered by compile_fail doctests on the builder types
-
-    // modifiers compose via blanket trait
-    #[test]
-    fn special_type_modifiers_compose() {
-        use crate::schema::ParseContext;
-        // optional buffer: missing field → None
-        let s: Schema = buffer().optional().into();
-        let mut ctx = ParseContext::new();
-        assert_eq!(s.parse_field(None, &mut ctx).unwrap(), None);
-
-        // describe on uri
-        let u: Schema = uri().describe("a URI field").into();
-        assert_eq!(u.modifiers.description.as_deref(), Some("a URI field"));
-
-        // default on json
-        let default_val = ZerxValue::Object(crate::Map::new());
-        let j: Schema = json().default(default_val.clone()).into();
-        assert_eq!(j.modifiers.default, Some(default_val));
-    }
-
-    // SchemaKind dispatch + Debug renders expected strings
-    #[test]
-    fn schema_kind_debug_t4() {
-        let cases: &[(&str, Schema)] = &[
-            ("Buffer", buffer().into()),
-            ("Uri", uri().into()),
-            ("Url", url().into()),
-            ("Json", json().into()),
-            ("JsonSchema", jsonschema().into()),
-        ];
-        for (expected, s) in cases {
-            let debug = format!("{:?}", s);
-            assert!(debug.contains(expected), "expected {expected} in: {debug}");
-        }
-    }
-
-    // composition — object mixing special types with complex types
-    #[test]
-    fn special_type_composition() {
-        use serde_json::json;
-
-        let schema = object([
-            ("avatar", buffer().mime("image/png").optional().into()),
-            ("home", url().into()),
-            ("meta", record(json()).into()),
-        ]);
-
-        // Valid input: avatar absent, home valid URL, meta a record of json values
-        let ok = val(
-            schema.clone(),
-            &json!({"home": "http://example.com", "meta": {"k": 1}}),
-        )
+    fn object_duplicate_key_semantics() {
+        // A repeated builder key replaces the earlier schema at the first
+        // occurrence's position.
+        let schema: Schema =
+            object([("a", s(string())), ("b", s(number())), ("a", s(number()))]).into();
+        assert!(compile(schema.clone())
+            .validate(&json!({"a": 1, "b": 2}))
+            .is_ok());
+        let ok = compile(schema).validate(&json!({"a": 1, "b": 2})).unwrap();
+        let keys: Vec<&str> = ok.as_object().unwrap().iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec!["a", "b"]);
+        let native = compile(object([
+            ("a", s(string())),
+            ("b", s(number())),
+            ("a", s(number())),
+        ]))
+        .to_json_schema()
         .unwrap();
-        let m = ok.as_object().unwrap();
-        assert!(m.get("avatar").is_none());
-        assert!(m.get("home").is_some());
+        let props = native["properties"].as_object().unwrap();
+        assert_eq!(props.len(), 2);
+        assert_eq!(
+            props.get("a").unwrap().get("type").unwrap().as_str(),
+            Some("number")
+        );
+    }
 
-        // Malformed home URL → INVALID_URL with path = ["home"]
-        let err = val(schema, &json!({"home": "ftp://bad", "meta": {}})).unwrap_err();
+    #[test]
+    fn clone_immutability_with_validators() {
+        let base = string().min(1);
+        let s2: Schema = base.clone().max(5).into();
+        let s1: Schema = base.into();
+        assert_eq!(s1.validators.len(), 1);
+        assert_eq!(s2.validators.len(), 2);
+        assert!(compile(s1).check(&ZerxValue::String("abc".into())).is_ok());
+        assert!(compile(s2)
+            .check(&ZerxValue::String("abcdef".into()))
+            .is_err());
+    }
+
+    #[test]
+    fn clone_immutability_object_mode() {
+        let base = object([("a", s(number()))]);
+        let passthrough: Schema = base.clone().passthrough().into();
+        let strict: Schema = base.clone().strict().into();
+        let with_extra = obj(vec![("a", ZerxValue::I64(1)), ("x", ZerxValue::I64(2))]);
+        assert!(compile(passthrough).check(&with_extra).is_ok());
+        assert_eq!(
+            compile(strict).check(&with_extra).unwrap_err().code,
+            ErrorCode::UNKNOWN_PROPERTY
+        );
+        assert_eq!(
+            compile(base).to_json_schema().unwrap()["additionalProperties"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn clone_immutability_partial() {
+        let base = object([("a", s(number()))]);
+        assert!(compile(base.clone().partial()).validate(&json!({})).is_ok());
+        assert_eq!(
+            compile(base).validate(&json!({})).unwrap_err().code,
+            ErrorCode::REQUIRED
+        );
+    }
+
+    #[test]
+    fn special_types_buffer_json_jsonschema_and_markers() {
+        // Buffer accepts only serialized bytes and keeps its MIME annotation.
+        struct Blob(Vec<u8>);
+        impl serde::Serialize for Blob {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_bytes(&self.0)
+            }
+        }
+        let bytes = compile(buffer()).validate(&Blob(vec![1, 2, 3])).unwrap();
+        assert!(bytes.is_identical(&ZerxValue::Bytes(vec![1, 2, 3])));
+        for bad in [json!([1, 2, 3]), json!("hi"), json!(7)] {
+            let err = compile(buffer()).validate(&bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::TYPE_MISMATCH, "{bad}");
+            assert_eq!(err.expected.as_deref(), Some("buffer"));
+        }
+        let mime: Schema = buffer().mime("image/png").into();
+        let mime_native = compile(mime).to_json_schema().unwrap();
+        assert_eq!(mime_native["format"], json!("buffer"));
+        assert_eq!(mime_native["contentMediaType"], json!("image/png"));
+        let base = buffer();
+        let with_mime: Schema = base.clone().mime("image/png").into();
+        let without: Schema = base.into();
+        assert_eq!(
+            compile(with_mime).to_json_schema().unwrap()["contentMediaType"],
+            json!("image/png")
+        );
+        assert!(compile(without)
+            .to_json_schema()
+            .unwrap()
+            .get("contentMediaType")
+            .is_none());
+
+        // JSON accepts every value, including bytes, and preserves identity.
+        for value in [
+            ZerxValue::I64(7),
+            ZerxValue::String("hi".into()),
+            ZerxValue::Null,
+        ] {
+            assert!(compile(crate::json()).check(&value).is_ok());
+        }
+        assert!(compile(crate::json()).validate(&Blob(vec![9, 8])).is_ok());
+
+        // JSON Schema accepts any object and rejects every other type.
+        assert!(compile(crate::jsonschema())
+            .validate(&json!({"type": "string"}))
+            .is_ok());
+        for bad in [json!(5), json!("x"), json!([]), json!(true)] {
+            assert_eq!(
+                compile(crate::jsonschema())
+                    .validate(&bad)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::TYPE_MISMATCH
+            );
+        }
+
+        // Multiline is only a meta hint; it adds no validator.
+        let b = string().multiline(3);
+        assert_eq!(
+            b.0.modifiers.meta.get("x-ui-multiline"),
+            Some(&ZerxValue::U64(3))
+        );
+        assert_eq!(b.0.validators.len(), 0);
+        assert!(compile(b).validate(&json!("x")).is_ok());
+
+        // Special-kind composition: optional buffer, URL, record(json).
+        let schema: Schema = object([
+            ("avatar", s(buffer().mime("image/png").optional())),
+            ("home", s(crate::url())),
+            ("meta", s(record(crate::json()))),
+        ])
+        .into();
+        let ok = compile(schema.clone())
+            .validate(&json!({"home": "http://example.com", "meta": {"k": 1}}))
+            .unwrap();
+        assert!(ok.as_object().unwrap().get("avatar").is_none());
+        let err = compile(schema)
+            .validate(&json!({"home": "ftp://bad", "meta": {}}))
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::INVALID_URL);
         assert_eq!(err.path, vec!["home"]);
     }
 
-    // clone immutability for buffer
     #[test]
-    fn buffer_clone_immutability() {
-        let base = buffer();
-        let with_mime: Schema = base.clone().mime("image/png").into();
-        let without: Schema = Schema::from(base);
-        assert_eq!(with_mime.modifiers.mime.as_deref(), Some("image/png"));
-        assert_eq!(without.modifiers.mime, None);
+    fn validator_order_type_before_refine_and_default_precedence() {
+        // A wrong type reports the type mismatch before validators/refinements.
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_clone = seen.clone();
+        let schema = string().min(3).refine(
+            move |_| {
+                seen_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                true
+            },
+            "never",
+        );
+        assert_eq!(
+            compile(schema.clone())
+                .validate(&json!(7))
+                .unwrap_err()
+                .code,
+            ErrorCode::TYPE_MISMATCH
+        );
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            compile(schema).validate(&json!("ab")).unwrap_err().code,
+            ErrorCode::STRING_TOO_SHORT
+        );
+
+        // Refinements aggregate in declaration order; the first failure wins.
+        let schema = number()
+            .int()
+            .refine(|v| v.as_i64().map(|n| n > 0).unwrap_or(false), "positive")
+            .refine(|v| v.as_i64().map(|n| n < 10).unwrap_or(false), "small");
+        let compiled = compile(schema);
+        assert!(compiled.check(&ZerxValue::I64(5)).is_ok());
+        assert_eq!(
+            compiled.check(&ZerxValue::I64(-1)).unwrap_err().message,
+            "positive"
+        );
+        assert_eq!(
+            compiled.check(&ZerxValue::I64(10)).unwrap_err().message,
+            "small"
+        );
+
+        // Defaults precede optional at parse time; check still sees original.
+        let schema = object([(
+            "x",
+            s(number().optional().default(ZerxValue::I64(4)).min(2)),
+        )]);
+        let compiled = compile(schema);
+        let original = json!({});
+        assert!(compiled.validate(&original).is_ok());
+        let parsed = compiled
+            .parse(crate::ZerxValue::from_serialize(&original).unwrap())
+            .unwrap();
+        assert_eq!(parsed.get("x"), Some(&ZerxValue::I64(4)));
+        assert_eq!(original.get("x"), None);
     }
 
-    // --- unique_items ---
-
-    fn uniq(items: Vec<ZerxValue>) -> Result<(), ZerxError> {
-        UniqueItems.validate(&ZerxValue::Array(items))
+    #[test]
+    fn literal_depth_boundary_and_nullable_defect_compile() {
+        // The depth limit counts container edges: MAX nested arrays are
+        // accepted and MAX+1 are defective, for literals and nullable nodes.
+        let at_limit = deep_value(MAX_PARSE_DEPTH, ZerxValue::Null);
+        let ok_literal = s(literal(at_limit));
+        assert!(ok_literal.compile().is_ok());
+        let over = deep_value(MAX_PARSE_DEPTH + 1, ZerxValue::Null);
+        let over_literal = s(literal(over.clone()));
+        assert_eq!(
+            over_literal.compile().unwrap_err().code,
+            ErrorCode::COMPILE_INVALID
+        );
+        let over_nullable: Schema = literal(over.clone()).nullable().into();
+        assert_eq!(
+            over_nullable.compile().unwrap_err().code,
+            ErrorCode::COMPILE_INVALID
+        );
+        assert_eq!(
+            s(string().nullable().default(over))
+                .compile()
+                .unwrap_err()
+                .code,
+            ErrorCode::COMPILE_INVALID
+        );
     }
 
     #[test]
-    fn unique_items_accepts_distinct_items() {
-        use serde_json::json;
-        assert!(val(array(string()).unique_items(), &json!(["a", "b"])).is_ok());
-        assert!(val(array(number()).unique_items(), &json!([1, 2])).is_ok());
-        assert!(val(
-            array(object([("id", string().into())])).unique_items(),
-            &json!([{"id": "a"}, {"id": "b"}])
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn unique_items_rejects_duplicate_scalar_and_object() {
-        use serde_json::json;
-        let err = val(array(string()).unique_items(), &json!(["a", "b", "a"])).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
-        assert_eq!(err.path, vec!["2"]);
-
-        let err2 = val(
-            array(object([("id", string().into())])).unique_items(),
-            &json!([{"id": "a"}, {"id": "a"}]),
-        )
-        .unwrap_err();
-        assert_eq!(err2.code, ErrorCode::ARRAY_NOT_UNIQUE);
-        assert_eq!(err2.path, vec!["1"]);
-    }
-
-    #[test]
-    fn unique_items_numeric_equality_is_exact() {
-        // Integer and float classes are distinct even at equal magnitude.
+    fn unique_items_scalar_kinds_widths_and_signed_zero() {
+        // Nulls, booleans, strings and bytes duplicate within their classes.
+        assert_eq!(
+            uniq(vec![ZerxValue::Null, ZerxValue::Null])
+                .unwrap_err()
+                .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
+        assert!(uniq(vec![ZerxValue::Null, ZerxValue::Bool(false)]).is_ok());
+        assert_eq!(
+            uniq(vec![ZerxValue::Bool(true), ZerxValue::Bool(true)])
+                .unwrap_err()
+                .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
+        assert_eq!(
+            uniq(vec![
+                ZerxValue::String("a".into()),
+                ZerxValue::String("a".into())
+            ])
+            .unwrap_err()
+            .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
+        assert_eq!(
+            uniq(vec![
+                ZerxValue::Bytes(vec![1, 2]),
+                ZerxValue::Bytes(vec![1, 2])
+            ])
+            .unwrap_err()
+            .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
+        // Equal integers across widths are duplicates; integer and float
+        // classes are distinct even when numerically equal.
+        let widths = [
+            ZerxValue::I64(7),
+            ZerxValue::U64(7),
+            ZerxValue::I128(7),
+            ZerxValue::U128(7),
+        ];
+        for pair in widths.windows(2) {
+            assert_eq!(
+                uniq(pair.to_vec()).unwrap_err().code,
+                ErrorCode::ARRAY_NOT_UNIQUE
+            );
+        }
         assert!(uniq(vec![ZerxValue::I64(1), ZerxValue::F64(1.0)]).is_ok());
-        assert!(uniq(vec![ZerxValue::F64(0.0), ZerxValue::I64(0)]).is_ok());
-        // Equal integer widths are duplicates.
-        assert!(uniq(vec![ZerxValue::U64(1), ZerxValue::I128(1)]).is_err());
-        assert!(uniq(vec![ZerxValue::I64(-1), ZerxValue::I128(-1)]).is_err());
-        assert!(uniq(vec![ZerxValue::F64(0.0), ZerxValue::F64(-0.0)]).is_err());
+        // Signed zeros are equal and duplicate; NaN never equals itself.
+        assert_eq!(
+            uniq(vec![ZerxValue::F64(-0.0), ZerxValue::F64(0.0)])
+                .unwrap_err()
+                .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
         assert!(uniq(vec![ZerxValue::F64(f64::NAN), ZerxValue::F64(f64::NAN)]).is_ok());
+        assert!(uniq(vec![ZerxValue::F64(f64::NAN), ZerxValue::F64(-0.0)]).is_ok());
 
-        let n = 1u64 << 53;
-        assert!(uniq(vec![ZerxValue::U64(n), ZerxValue::U64(n + 1)]).is_ok());
-        assert!(uniq(vec![ZerxValue::U64(n + 1), ZerxValue::F64(n as f64)]).is_ok());
-        assert!(uniq(vec![ZerxValue::F64(n as f64), ZerxValue::F64(n as f64)]).is_err());
+        // A large array exercises the hash buckets without quadratic scans.
+        let large: Vec<ZerxValue> = (0..5_000).map(ZerxValue::I64).collect();
+        assert!(uniq(large.clone()).is_ok());
+        let mut dup = large;
+        dup.push(ZerxValue::I64(1_234));
+        let err = uniq(dup).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
+        assert_eq!(err.path, vec!["5000"]);
     }
 
     #[test]
-    fn unique_items_ignores_object_key_order() {
+    fn unique_items_object_order_nested_arrays_paths_and_order() {
         let mut a = crate::Map::new();
         a.insert("a", ZerxValue::I64(1));
         a.insert("b", ZerxValue::I64(2));
         let mut b = crate::Map::new();
         b.insert("b", ZerxValue::I64(2));
         b.insert("a", ZerxValue::I64(1));
-        let err = uniq(vec![ZerxValue::Object(a), ZerxValue::Object(b)]).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
-    }
-
-    #[test]
-    fn unique_items_nested_arrays_are_order_sensitive() {
+        assert_eq!(
+            uniq(vec![ZerxValue::Object(a), ZerxValue::Object(b)])
+                .unwrap_err()
+                .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
         let one_two = || ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]);
         assert!(uniq(vec![one_two(), one_two()]).is_err());
         let two_one = ZerxValue::Array(vec![ZerxValue::I64(2), ZerxValue::I64(1)]);
         assert!(uniq(vec![one_two(), two_one]).is_ok());
-    }
 
-    #[test]
-    fn unique_items_bytes_only_equal_bytes() {
-        assert!(uniq(vec![ZerxValue::Bytes(vec![1]), ZerxValue::Bytes(vec![1])]).is_err());
-        assert!(uniq(vec![
-            ZerxValue::Bytes(vec![1]),
-            ZerxValue::Array(vec![ZerxValue::I64(1)])
-        ])
-        .is_ok());
-        assert!(uniq(vec![
-            ZerxValue::Bytes(b"a".to_vec()),
-            ZerxValue::String("a".to_string())
-        ])
-        .is_ok());
-    }
-
-    #[test]
-    fn unique_items_nullable_short_circuits_null() {
-        use serde_json::json;
-        let schema = array(string()).unique_items().nullable();
-        assert!(val(schema.clone(), &json!(null)).is_ok());
-        let err = val(schema, &json!(["x", "x"])).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
-    }
-
-    #[test]
-    fn unique_items_error_path_prepends_parent_segments() {
-        use serde_json::json;
-        let schema = object([("tags", array(string()).unique_items().into())]);
-        let err = val(schema, &json!({"tags": ["a", "a"]})).unwrap_err();
+        // The error path points at the later duplicate inside a parent field.
+        let schema = object([("tags", s(array(string()).unique_items()))]);
+        let err = compile(schema)
+            .validate(&json!({"tags": ["a", "a"]}))
+            .unwrap_err();
         assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
         assert_eq!(err.path, vec!["tags", "1"]);
-    }
 
-    #[test]
-    fn unique_items_checks_input_before_element_processing() {
-        use serde_json::json;
-
-        // The inputs differ in the stripped `x` key, so uniqueness accepts even
-        // though `strip` makes the parsed outputs equal.
-        let stripped = array(object([("a", number().into())]).strip()).unique_items();
-        assert!(val(stripped, &json!([{"a": 1, "x": 1}, {"a": 1, "x": 2}])).is_ok());
-
-        // The validator runs before the array's refinement.
+        // Uniqueness runs on the input before element processing (strip) and
+        // before the array's own refinement.
+        let stripped = array(s(object([("a", s(number()))]).strip())).unique_items();
+        assert!(compile(stripped)
+            .validate(&json!([{"a": 1, "x": 1}, {"a": 1, "x": 2}]))
+            .is_ok());
         let refined = array(number()).unique_items().refine(|_| false, "never");
-        let err = val(refined, &json!([1, 1])).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
-    }
+        assert_eq!(
+            compile(refined).validate(&json!([1, 1])).unwrap_err().code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
 
-    fn deep_value(depth: usize, leaf: ZerxValue) -> ZerxValue {
-        let mut v = leaf;
-        for _ in 0..depth {
-            v = ZerxValue::Array(vec![v]);
-        }
-        v
+        // Nullable uniqueness short-circuits null and still enforces arrays.
+        let schema = array(string()).unique_items().nullable();
+        assert!(compile(schema.clone()).validate(&json!(null)).is_ok());
+        assert_eq!(
+            compile(schema)
+                .validate(&json!(["x", "x"]))
+                .unwrap_err()
+                .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
+
+        // A tuple carries the same uniqueness contract at runtime.
+        let schema = tuple([s(string()), s(string())]).unique_items();
+        assert!(compile(schema.clone()).validate(&json!(["a", "b"])).is_ok());
+        assert_eq!(
+            compile(schema)
+                .validate(&json!(["a", "a"]))
+                .unwrap_err()
+                .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
     }
 
     #[test]
-    fn unique_items_deep_values_do_not_overflow_the_stack() {
+    fn unique_items_deep_values_are_stack_safe() {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 const DEPTH: usize = 100_000;
-
                 let a = deep_value(DEPTH, ZerxValue::Null);
                 let b = deep_value(DEPTH, ZerxValue::Null);
                 assert!(literal_eq(&a, &b));
-                assert!(check_literal(&a, &b).is_ok());
-                std::mem::forget((a, b));
-
-                let a = deep_value(DEPTH, ZerxValue::Null);
-                let b = deep_value(DEPTH, ZerxValue::Bool(true));
-                assert!(!literal_eq(&a, &b));
-                assert!(check_literal(&a, &b).is_err());
-                std::mem::forget((a, b));
-
-                let items = vec![
-                    deep_value(DEPTH, ZerxValue::Null),
-                    deep_value(DEPTH, ZerxValue::Null),
-                ];
+                let items = vec![a, b];
                 assert_eq!(first_duplicate(&items), Some((0, 1)));
                 let v = ZerxValue::Array(items);
                 assert_eq!(
                     UniqueItems.validate(&v).unwrap_err().code,
                     ErrorCode::ARRAY_NOT_UNIQUE
                 );
-                std::mem::forget(v);
+                crate::value::dispose(v);
 
-                let items = vec![
-                    deep_value(DEPTH, ZerxValue::Null),
-                    deep_value(DEPTH, ZerxValue::Bool(true)),
-                ];
+                let c = deep_value(DEPTH, ZerxValue::Null);
+                let d = deep_value(DEPTH, ZerxValue::Bool(true));
+                assert!(!literal_eq(&c, &d));
+                let items = vec![c, d];
                 assert_eq!(first_duplicate(&items), None);
                 let v = ZerxValue::Array(items);
                 assert!(UniqueItems.validate(&v).is_ok());
-                std::mem::forget(v);
+                crate::value::dispose(v);
             })
             .unwrap()
             .join()
@@ -4230,105 +2415,208 @@ mod tests {
     }
 
     #[test]
-    fn unique_items_deep_values_through_schema() {
-        std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(|| {
-                const DEPTH: usize = 1_000;
-                let schema: Schema = array(crate::any()).unique_items().into();
+    fn forbidden_hash_collisions_decide_uniqueness_by_semantic_equality() {
+        // Force every candidate into the same hash bucket; only semantic
+        // equality may decide a duplicate pair.
+        let collide = |items: &[ZerxValue]| first_duplicate_with(items, |_| 0);
 
-                let dup = ZerxValue::Array(vec![
-                    deep_value(DEPTH, ZerxValue::Null),
-                    deep_value(DEPTH, ZerxValue::Null),
-                ]);
-                let err = schema
-                    .parse_present(&dup, &mut ParseContext::new())
-                    .unwrap_err();
-                assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
-                assert_eq!(err.path, vec!["1"]);
-                std::mem::forget(dup);
+        // Integer widths equal mathematically collide semantically.
+        let widths = [
+            ZerxValue::I64(1),
+            ZerxValue::U64(1),
+            ZerxValue::I128(1),
+            ZerxValue::U128(1),
+        ];
+        assert_eq!(collide(&widths), Some((0, 1)));
+        assert_eq!(collide(&widths[1..]), Some((0, 1)));
+        assert_eq!(collide(&widths[2..]), Some((0, 1)));
 
-                let distinct = ZerxValue::Array(vec![
-                    deep_value(DEPTH, ZerxValue::Null),
-                    deep_value(DEPTH, ZerxValue::Bool(true)),
-                ]);
-                let out = schema
-                    .parse_present(&distinct, &mut ParseContext::new())
-                    .expect("distinct deep values accepted");
-                std::mem::forget(distinct);
-                std::mem::forget(out);
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        // Integer versus float are distinct; the integer pair still collides.
+        assert_eq!(collide(&[ZerxValue::I64(1), ZerxValue::F64(1.0)]), None);
+        assert_eq!(
+            collide(&[ZerxValue::F64(1.0), ZerxValue::I64(1), ZerxValue::I64(1)]),
+            Some((1, 2))
+        );
+        assert_eq!(
+            collide(&[ZerxValue::F64(-0.0), ZerxValue::I64(1), ZerxValue::F64(0.0)]),
+            Some((0, 2))
+        );
+
+        // NaN never equals NaN, even with identical forced hashes.
+        assert_eq!(
+            collide(&[ZerxValue::F64(f64::NAN), ZerxValue::F64(f64::NAN)]),
+            None
+        );
+
+        // Object insertion order is ignored; nested array order is sensitive.
+        let obj = |entries: [(&str, i64); 2]| {
+            let mut m = crate::Map::new();
+            for (k, v) in entries {
+                m.insert(k, ZerxValue::I64(v));
+            }
+            ZerxValue::Object(m)
+        };
+        assert_eq!(
+            collide(&[obj([("a", 1), ("b", 2)]), obj([("b", 2), ("a", 1)])]),
+            Some((0, 1))
+        );
+        let one_two = || ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]);
+        let two_one = ZerxValue::Array(vec![ZerxValue::I64(2), ZerxValue::I64(1)]);
+        assert_eq!(collide(&[one_two(), two_one]), None);
+        assert_eq!(collide(&[one_two(), one_two()]), Some((0, 1)));
+
+        // Earliest matching index and earliest later item win.
+        let items = [
+            ZerxValue::I64(1),
+            ZerxValue::F64(1.0),
+            ZerxValue::U64(1),
+            ZerxValue::I128(1),
+        ];
+        assert_eq!(collide(&items), Some((0, 2)));
+        let items = [ZerxValue::F64(1.0), ZerxValue::I64(1), ZerxValue::U64(1)];
+        assert_eq!(collide(&items), Some((1, 2)));
+        // The public uniqueness validator uses the same collision-safe path.
+        let dup = ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::U128(1)]);
+        assert_eq!(
+            UniqueItems.validate(&dup).unwrap_err().code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
     }
 
     #[test]
-    fn unique_items_large_array_is_bucketed() {
-        use serde_json::json;
-        let schema = array(object([("id", number().into())])).unique_items();
-        let mut items: Vec<serde_json::Value> = (0..50_000).map(|i| json!({"id": i})).collect();
-        assert!(val(schema.clone(), &items).is_ok());
-        items.push(json!({"id": 0}));
-        let err = val(schema, &items).unwrap_err();
-        assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
-        assert_eq!(err.path, vec!["50000"]);
-    }
-
-    // ------------------------------------------------------------------
-    // Literal constants and the value nesting bound
-    // ------------------------------------------------------------------
-
-    fn on_2mb_thread<F: FnOnce() + Send + 'static>(f: F) {
-        std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(f)
-            .expect("spawn deep-test thread")
-            .join()
-            .expect("deep-test thread panicked");
-    }
-
-    fn nested_value(depth: usize) -> ZerxValue {
-        let mut v = ZerxValue::I64(0);
-        for _ in 0..depth {
-            v = ZerxValue::Array(vec![v]);
+    fn semantic_value_hash_consistency_matrix() {
+        use std::hash::{Hash, Hasher};
+        fn hash(value: &ZerxValue) -> u64 {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            value.hash(&mut h);
+            h.finish()
         }
-        v
+        // Equal values across integer widths and signed zeros hash equally.
+        let widths = [
+            ZerxValue::I64(5),
+            ZerxValue::U64(5),
+            ZerxValue::I128(5),
+            ZerxValue::U128(5),
+        ];
+        for pair in widths.windows(2) {
+            assert_eq!(pair[0], pair[1]);
+            assert_eq!(hash(&pair[0]), hash(&pair[1]));
+        }
+        assert_eq!(ZerxValue::F64(-0.0), ZerxValue::F64(0.0));
+        assert_eq!(hash(&ZerxValue::F64(-0.0)), hash(&ZerxValue::F64(0.0)));
+        // Integer and float classes are distinct for equality and hashing.
+        assert_ne!(ZerxValue::I64(5), ZerxValue::F64(5.0));
+        assert_ne!(hash(&ZerxValue::I64(5)), hash(&ZerxValue::F64(5.0)));
+        // NaN is never equal to itself.
+        assert_ne!(ZerxValue::F64(f64::NAN), ZerxValue::F64(f64::NAN));
+        // Object key order hashes commutatively; nested array order does not.
+        let mut a = crate::Map::new();
+        a.insert("x", ZerxValue::I64(1));
+        a.insert("y", ZerxValue::I64(2));
+        let mut b = crate::Map::new();
+        b.insert("y", ZerxValue::I64(2));
+        b.insert("x", ZerxValue::I64(1));
+        assert_eq!(hash(&ZerxValue::Object(a)), hash(&ZerxValue::Object(b)));
+        let one_two = ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::I64(2)]);
+        let two_one = ZerxValue::Array(vec![ZerxValue::I64(2), ZerxValue::I64(1)]);
+        assert_ne!(one_two, two_one);
+        assert_ne!(hash(&one_two), hash(&two_one));
     }
 
     #[test]
-    fn literal_deep_value_fails_closed() {
-        on_2mb_thread(|| {
-            let s: Schema = literal(nested_value(100_000)).into();
-            let cloned = s.clone();
+    fn discriminated_union_happy_path_and_config_errors() {
+        let du = discriminated_union(
+            "kind",
+            [
+                s(object([
+                    ("kind", s(literal("human"))),
+                    ("session", s(string())),
+                ])),
+                s(object([
+                    ("kind", s(literal("tool"))),
+                    ("tool", s(string())),
+                ])),
+            ],
+        );
+        let compiled = compile(du);
+        assert!(compiled
+            .validate(&json!({"kind": "human", "session": "s"}))
+            .is_ok());
+        assert!(compiled
+            .validate(&json!({"kind": "tool", "tool": "t"}))
+            .is_ok());
+        let err = compiled.validate(&json!({"kind": "other"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT);
+        let err = compiled.validate(&json!({"session": "s"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT);
+        let err = compiled.validate(&json!(7)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
+        let err = compiled
+            .validate(&json!({"kind": "human", "session": 7}))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
+        assert_eq!(err.path, vec!["session"]);
+
+        // Compiled configuration diagnostics cover every malformed variant.
+        let one = |field: Schema| s(object([("kind", field)]));
+        let bad = [
+            discriminated_union("kind", [s(number())]),
+            discriminated_union("kind", [one(s(string()))]),
+            discriminated_union("kind", [one(s(literal("human").optional()))]),
+            discriminated_union("kind", [one(s(literal("human").default("human")))]),
+            discriminated_union("kind", [one(s(literal("human").nullable()))]),
+            discriminated_union("kind", [one(s(literal("human"))), one(s(literal("human")))]),
+            discriminated_union("kind", [one(s(literal(1.0)))]),
+        ];
+        for schema in bad {
+            let real: Schema = schema.into();
             assert_eq!(
-                cloned.validate(&1i64).unwrap_err().code,
-                ErrorCode::PARSE_DEPTH_EXCEEDED
+                real.compile().unwrap_err().code,
+                ErrorCode::INVALID_DISCRIMINATED_UNION
             );
-            assert_eq!(s.to_json_schema(), serde_json::Value::Bool(false));
-            drop(s);
-        });
+        }
     }
 
     #[test]
-    fn literal_deep_value_nullable_exports_null() {
-        on_2mb_thread(|| {
-            let s: Schema = literal(nested_value(100_000)).nullable().into();
-            assert!(
-                s.validate(&ZerxValue::Null)
-                    .unwrap()
-                    .is_identical(&ZerxValue::Null),
-                "expected identical representation"
-            );
-            assert_eq!(s.to_json_schema(), serde_json::json!({"type": "null"}));
-        });
-    }
-
-    #[test]
-    fn literal_value_at_limit_is_kept() {
-        let v = nested_value(MAX_PARSE_DEPTH);
-        let s: Schema = literal(v.clone()).into();
-        assert!(s.validate(&v).is_ok());
-        assert_eq!(s.to_json_schema(), serde_json::json!({"const": v}));
+    fn discriminator_integer_widths_dispatch_and_float_inputs_refuse() {
+        let du = discriminated_union(
+            "k",
+            [
+                s(object([("k", s(literal(-1i64))), ("payload", s(string()))])),
+                s(object([
+                    ("k", s(literal(u64::MAX))),
+                    ("payload", s(string())),
+                ])),
+            ],
+        );
+        let compiled = compile(du);
+        let input = |k: ZerxValue| {
+            let mut map = crate::Map::new();
+            map.insert("k", k);
+            map.insert("payload", ZerxValue::String("x".into()));
+            ZerxValue::Object(map)
+        };
+        for k in [
+            ZerxValue::I64(-1),
+            ZerxValue::I128(-1),
+            ZerxValue::U64(u64::MAX),
+            ZerxValue::U128(u128::from(u64::MAX)),
+        ] {
+            assert!(compiled.check(&input(k.clone())).is_ok(), "{k:?}");
+            assert!(compiled.parse(input(k)).is_ok());
+        }
+        for k in [
+            ZerxValue::F64(-1.0),
+            ZerxValue::F64(u64::MAX as f64),
+            ZerxValue::F64(1.5),
+            ZerxValue::F64(f64::NAN),
+        ] {
+            let err = compiled.check(&input(k.clone())).unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_DISCRIMINANT, "{k:?}");
+            assert_eq!(err.path, Vec::<String>::new(), "{k:?}");
+            assert_eq!(err.received.as_deref(), Some("number"), "{k:?}");
+            let parse_err = compiled.parse(input(k.clone())).unwrap_err();
+            assert_eq!(parse_err.code, ErrorCode::INVALID_DISCRIMINANT, "{k:?}");
+        }
     }
 }

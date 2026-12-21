@@ -1,0 +1,1798 @@
+{
+  "source": {
+    "project": "lattice",
+    "path": "spec/vectors/values.json"
+  },
+  "vectors": [
+    {
+      "id": "empty",
+      "input": {
+        "": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "dot",
+      "input": {
+        ".": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "parent",
+      "input": {
+        "..": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "nul",
+      "input": {
+        "\u0000x": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "linebreak",
+      "input": {
+        "a\nb": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "c0",
+      "input": {
+        "x\u001f": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "del",
+      "input": {
+        "": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "c1-first",
+      "input": {
+        "": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "c1-last",
+      "input": {
+        "ab": 1
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "nested",
+      "input": {
+        "items": [
+          {
+            "ok": 1
+          },
+          {
+            "..": 2
+          }
+        ]
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "duplicate",
+      "input_json": "{\"name\":1,\"name\":2}",
+      "expected": "rejected"
+    },
+    {
+      "id": "nested-duplicate",
+      "input_json": "{\"items\":[{\"x\":1,\"\\u0078\":2}]}",
+      "expected": "rejected"
+    },
+    {
+      "id": "dots",
+      "input": {
+        ".gitignore": 0,
+        "...": 1,
+        "%2E": 2
+      },
+      "expected": "valid",
+      "reads": [
+        {
+          "uri": "demo:/obj/.gitignore",
+          "value": 0
+        },
+        {
+          "uri": "demo:/obj/...",
+          "value": 1
+        },
+        {
+          "uri": "demo:/obj/%252E",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "id": "segments",
+      "input": {
+        "a/b": 0,
+        "a%2Fb": 1,
+        "a:b": 2,
+        "@name": 3,
+        "*": 4
+      },
+      "expected": "valid",
+      "reads": [
+        {
+          "uri": "demo:/obj/a%2Fb",
+          "value": 0
+        },
+        {
+          "uri": "demo:/obj/a%252Fb",
+          "value": 1
+        },
+        {
+          "uri": "demo:/obj/a%3Ab",
+          "value": 2
+        },
+        {
+          "uri": "demo:/obj/@name",
+          "value": 3
+        },
+        {
+          "uri": "demo:/obj/%2A",
+          "value": 4
+        }
+      ]
+    },
+    {
+      "id": "text",
+      "input": {
+        "A": 0,
+        "a": 1,
+        "ü": 2,
+        "ü": 3,
+        " ": 4,
+        " ": 5
+      },
+      "expected": "valid",
+      "reads": [
+        {
+          "uri": "demo:/obj/A",
+          "value": 0
+        },
+        {
+          "uri": "demo:/obj/a",
+          "value": 1
+        },
+        {
+          "uri": "demo:/obj/ü",
+          "value": 2
+        },
+        {
+          "uri": "demo:/obj/ü",
+          "value": 3
+        },
+        {
+          "uri": "demo:/obj/ ",
+          "value": 4
+        },
+        {
+          "uri": "demo:/obj/ ",
+          "value": 5
+        }
+      ]
+    },
+    {
+      "id": "nested-path",
+      "input": {
+        "a/b": [
+          {
+            "a:b": false
+          }
+        ]
+      },
+      "expected": "valid",
+      "reads": [
+        {
+          "uri": "demo:/obj/a%2Fb/0/a%3Ab",
+          "value": false
+        }
+      ]
+    },
+    {
+      "id": "ordinary-strings",
+      "input": {
+        "values": [
+          "",
+          ".",
+          "..",
+          "\n",
+          "\u0000"
+        ]
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "empty-text",
+      "input": "",
+      "expected": "valid",
+      "metrics": {
+        "depth": 0,
+        "nodes": 1,
+        "bytes": 0
+      }
+    },
+    {
+      "id": "empty-array",
+      "input": [],
+      "expected": "valid",
+      "metrics": {
+        "depth": 1,
+        "nodes": 1,
+        "bytes": 0
+      }
+    },
+    {
+      "id": "empty-object",
+      "input": {},
+      "expected": "valid",
+      "metrics": {
+        "depth": 1,
+        "nodes": 1,
+        "bytes": 0
+      }
+    },
+    {
+      "id": "empty-texts",
+      "input": [
+        "",
+        "",
+        ""
+      ],
+      "expected": "valid",
+      "metrics": {
+        "depth": 1,
+        "nodes": 4,
+        "bytes": 0
+      }
+    },
+    {
+      "id": "key-bytes",
+      "input": {
+        "name": "Martin"
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 1,
+        "nodes": 2,
+        "bytes": 10
+      }
+    },
+    {
+      "id": "utf8",
+      "input": {
+        "ü": [
+          "🎬",
+          {}
+        ]
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 3,
+        "nodes": 4,
+        "bytes": 6
+      }
+    },
+    {
+      "id": "raw-key",
+      "input": {
+        "a/b": "x"
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 1,
+        "nodes": 2,
+        "bytes": 4
+      }
+    },
+    {
+      "id": "numeric-array",
+      "input": [
+        1,
+        2,
+        3
+      ],
+      "expected": "valid",
+      "metrics": {
+        "depth": 1,
+        "nodes": 4,
+        "bytes": 24
+      }
+    },
+    {
+      "id": "branches",
+      "input": [
+        [
+          "x"
+        ],
+        [
+          "x"
+        ]
+      ],
+      "expected": "valid",
+      "metrics": {
+        "depth": 2,
+        "nodes": 5,
+        "bytes": 2
+      }
+    },
+    {
+      "id": "buffer",
+      "build": {
+        "buffer": [
+          0,
+          128,
+          255
+        ]
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 0,
+        "nodes": 1,
+        "bytes": 3
+      }
+    },
+    {
+      "id": "million",
+      "build": {
+        "repeat": {
+          "count": 1000000,
+          "value": ""
+        }
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 1,
+        "nodes": 1000001,
+        "bytes": 0
+      }
+    },
+    {
+      "id": "arrays-63",
+      "build": {
+        "wrap": [
+          "array"
+        ],
+        "count": 63,
+        "value": ""
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 63,
+        "nodes": 64,
+        "bytes": 0
+      }
+    },
+    {
+      "id": "arrays-64",
+      "build": {
+        "wrap": [
+          "array"
+        ],
+        "count": 64,
+        "value": ""
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 64,
+        "nodes": 65,
+        "bytes": 0
+      }
+    },
+    {
+      "id": "arrays-65",
+      "build": {
+        "wrap": [
+          "array"
+        ],
+        "count": 65,
+        "value": ""
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "objects-63",
+      "build": {
+        "wrap": [
+          "object"
+        ],
+        "count": 63,
+        "value": ""
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 63,
+        "nodes": 64,
+        "bytes": 63
+      }
+    },
+    {
+      "id": "objects-64",
+      "build": {
+        "wrap": [
+          "object"
+        ],
+        "count": 64,
+        "value": ""
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 64,
+        "nodes": 65,
+        "bytes": 64
+      }
+    },
+    {
+      "id": "objects-65",
+      "build": {
+        "wrap": [
+          "object"
+        ],
+        "count": 65,
+        "value": ""
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "mixed-63",
+      "build": {
+        "wrap": [
+          "array",
+          "object"
+        ],
+        "count": 63,
+        "value": ""
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 63,
+        "nodes": 64,
+        "bytes": 31
+      }
+    },
+    {
+      "id": "mixed-64",
+      "build": {
+        "wrap": [
+          "array",
+          "object"
+        ],
+        "count": 64,
+        "value": ""
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 64,
+        "nodes": 65,
+        "bytes": 32
+      }
+    },
+    {
+      "id": "mixed-65",
+      "build": {
+        "wrap": [
+          "array",
+          "object"
+        ],
+        "count": 65,
+        "value": ""
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "replace-at-limit",
+      "build": {
+        "wrap": [
+          "object"
+        ],
+        "count": 64,
+        "value": ""
+      },
+      "replace": {
+        "path": [
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x",
+          "x"
+        ],
+        "value": [],
+        "expected": "rejected"
+      },
+      "expected": "valid",
+      "metrics": {
+        "depth": 64,
+        "nodes": 65,
+        "bytes": 64
+      }
+    },
+    {
+      "id": "null-root",
+      "input": null,
+      "expected": "rejected"
+    },
+    {
+      "id": "null-field",
+      "input": {
+        "s": null
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "null-item",
+      "input": [
+        {
+          "a": [
+            null
+          ]
+        }
+      ],
+      "expected": "rejected"
+    },
+    {
+      "id": "sparse",
+      "build": {
+        "sparse": [
+          0,
+          2
+        ]
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "non-string-key",
+      "build": {
+        "pairs": [
+          [
+            1,
+            "a"
+          ]
+        ]
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "invalid-utf8",
+      "build": {
+        "text_bytes": [
+          192,
+          175
+        ]
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "nested-infinity",
+      "build": {
+        "array": [
+          {
+            "float_bits": "7ff0000000000000"
+          }
+        ]
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "integer-min",
+      "build": {
+        "integer": "-9223372036854775808"
+      },
+      "metrics": {
+        "depth": 0,
+        "bytes": 8,
+        "nodes": 1
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "integer-below",
+      "build": {
+        "integer": "-9223372036854775809"
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "integer-signed-max",
+      "build": {
+        "integer": "9223372036854775807"
+      },
+      "metrics": {
+        "depth": 0,
+        "bytes": 8,
+        "nodes": 1
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "integer-unsigned",
+      "build": {
+        "integer": "9223372036854775808"
+      },
+      "metrics": {
+        "depth": 0,
+        "bytes": 8,
+        "nodes": 1
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "integer-max",
+      "build": {
+        "integer": "18446744073709551615"
+      },
+      "metrics": {
+        "depth": 0,
+        "bytes": 8,
+        "nodes": 1
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "integer-above",
+      "build": {
+        "integer": "18446744073709551616"
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "float-nan",
+      "build": {
+        "float_bits": "7ff8000000000000"
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "float-positive-infinity",
+      "build": {
+        "float_bits": "7ff0000000000000"
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "float-negative-infinity",
+      "build": {
+        "float_bits": "fff0000000000000"
+      },
+      "expected": "rejected"
+    },
+    {
+      "id": "float-subnormal",
+      "build": {
+        "float_bits": "0000000000000001"
+      },
+      "metrics": {
+        "depth": 0,
+        "bytes": 8,
+        "nodes": 1
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "float-largest",
+      "build": {
+        "float_bits": "7fefffffffffffff"
+      },
+      "metrics": {
+        "depth": 0,
+        "bytes": 8,
+        "nodes": 1
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "bool",
+      "input": false,
+      "metrics": {
+        "depth": 0,
+        "bytes": 1,
+        "nodes": 1
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "mixed",
+      "input": [
+        false,
+        1,
+        1.0
+      ],
+      "metrics": {
+        "depth": 1,
+        "bytes": 17,
+        "nodes": 4
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "nested-metrics",
+      "input": {
+        "ä": [
+          true,
+          {
+            "n": 42,
+            "x": -0.0
+          }
+        ]
+      },
+      "metrics": {
+        "depth": 3,
+        "bytes": 21,
+        "nodes": 6
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-order",
+      "input": {
+        "a": 1,
+        "b": [
+          true,
+          "a"
+        ]
+      },
+      "compare": {
+        "input": {
+          "b": [
+            true,
+            "a"
+          ],
+          "a": 1
+        },
+        "equal": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-nested-type",
+      "input": {
+        "a": [
+          1
+        ]
+      },
+      "compare": {
+        "input": {
+          "a": [
+            1.0
+          ]
+        },
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-order-array",
+      "input": [
+        1,
+        2
+      ],
+      "compare": {
+        "input": [
+          2,
+          1
+        ],
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-bool",
+      "input": false,
+      "compare": {
+        "input": 0,
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-classes",
+      "input": 1,
+      "compare": {
+        "input": 1.0,
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-unicode",
+      "input": "ü",
+      "compare": {
+        "input": "ü",
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-empty",
+      "input": [],
+      "compare": {
+        "input": {},
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-absent",
+      "input": {},
+      "compare": {
+        "input": {
+          "a": false
+        },
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-same-array",
+      "input": [
+        1,
+        2
+      ],
+      "compare": {
+        "input": [
+          1,
+          2
+        ],
+        "equal": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-signed-zero",
+      "build": {
+        "float_bits": "0000000000000000"
+      },
+      "compare": {
+        "build": {
+          "float_bits": "8000000000000000"
+        },
+        "equal": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "normalize-negative-zero",
+      "build": {
+        "float_bits": "8000000000000000"
+      },
+      "stored_float_bits": "0000000000000000",
+      "expected": "valid"
+    },
+    {
+      "id": "eq-nested-zero",
+      "input": {
+        "a": [
+          -0.0
+        ]
+      },
+      "compare": {
+        "input": {
+          "a": [
+            0.0
+          ]
+        },
+        "equal": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-zero-classes",
+      "input": 0,
+      "compare": {
+        "input": -0.0,
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-width",
+      "build": {
+        "i64": "42"
+      },
+      "compare": {
+        "build": {
+          "u64": "42"
+        },
+        "equal": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-buffer",
+      "build": {
+        "buffer": [
+          0,
+          255
+        ]
+      },
+      "compare": {
+        "build": {
+          "buffer": [
+            0,
+            255
+          ]
+        },
+        "equal": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-buffer-order",
+      "build": {
+        "buffer": [
+          0,
+          255
+        ]
+      },
+      "compare": {
+        "build": {
+          "buffer": [
+            255,
+            0
+          ]
+        },
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-buffer-array",
+      "build": {
+        "buffer": [
+          65
+        ]
+      },
+      "compare": {
+        "input": [
+          65
+        ],
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-buffer-text",
+      "build": {
+        "buffer": [
+          65
+        ]
+      },
+      "compare": {
+        "input": "A",
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "eq-empty-buffer",
+      "build": {
+        "buffer": []
+      },
+      "compare": {
+        "input": [],
+        "equal": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-float-int",
+      "input": 1.0,
+      "convert": {
+        "target": "i64",
+        "accepted": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-string-int",
+      "input": "42",
+      "convert": {
+        "target": "i64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-u64-i64",
+      "build": {
+        "integer": "9223372036854775808"
+      },
+      "convert": {
+        "target": "i64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-neg-unsigned",
+      "input": -1,
+      "convert": {
+        "target": "u64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-fits",
+      "input": 255,
+      "convert": {
+        "target": "u8",
+        "accepted": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-too-wide",
+      "input": 256,
+      "convert": {
+        "target": "u8",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-fraction",
+      "build": {
+        "float_bits": "4036800000000000"
+      },
+      "convert": {
+        "target": "i64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-negative-float",
+      "build": {
+        "float_bits": "bff0000000000000"
+      },
+      "convert": {
+        "target": "u64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-float-u8",
+      "build": {
+        "float_bits": "406fe00000000000"
+      },
+      "convert": {
+        "target": "u8",
+        "accepted": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-float-u8-over",
+      "build": {
+        "float_bits": "4070000000000000"
+      },
+      "convert": {
+        "target": "u8",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-i64-min",
+      "build": {
+        "float_bits": "c3e0000000000000"
+      },
+      "convert": {
+        "target": "i64",
+        "accepted": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-i64-over",
+      "build": {
+        "float_bits": "43e0000000000000"
+      },
+      "convert": {
+        "target": "i64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-u64-over",
+      "build": {
+        "float_bits": "43f0000000000000"
+      },
+      "convert": {
+        "target": "u64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-exact",
+      "build": {
+        "integer": "9007199254740992"
+      },
+      "convert": {
+        "target": "f64",
+        "accepted": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-rounded",
+      "build": {
+        "integer": "9007199254740993"
+      },
+      "convert": {
+        "target": "f64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-exact-above",
+      "build": {
+        "integer": "9007199254740994"
+      },
+      "convert": {
+        "target": "f64",
+        "accepted": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-u64-max",
+      "build": {
+        "integer": "18446744073709551615"
+      },
+      "convert": {
+        "target": "f64",
+        "accepted": false
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "convert-int-float",
+      "input": 1,
+      "convert": {
+        "target": "f64",
+        "accepted": true
+      },
+      "expected": "valid"
+    },
+    {
+      "id": "positions",
+      "input": [
+        "first",
+        "second"
+      ],
+      "reads": [
+        {
+          "uri": "demo:/obj/0",
+          "value": "first"
+        },
+        {
+          "uri": "demo:/obj/1",
+          "value": "second"
+        },
+        {
+          "uri": "demo:/obj/%31",
+          "value": "second"
+        },
+        {
+          "uri": "demo:/obj/2",
+          "error": "not_found",
+          "listed": []
+        },
+        {
+          "uri": "demo:/obj/01",
+          "error": "not_found",
+          "listed": []
+        },
+        {
+          "uri": "demo:/obj/+1",
+          "error": "not_found",
+          "listed": []
+        },
+        {
+          "uri": "demo:/obj/-1",
+          "error": "not_found",
+          "listed": []
+        },
+        {
+          "uri": "demo:/obj/1.0",
+          "error": "not_found",
+          "listed": []
+        },
+        {
+          "uri": "demo:/obj/0x10",
+          "error": "not_found",
+          "listed": []
+        },
+        {
+          "uri": "demo:/obj/٠",
+          "error": "not_found",
+          "listed": []
+        },
+        {
+          "uri": "demo:/obj/18446744073709551616",
+          "error": "not_found",
+          "listed": []
+        },
+        {
+          "uri": "demo:/obj/%301",
+          "error": "not_found",
+          "listed": []
+        }
+      ],
+      "expected": "valid"
+    },
+    {
+      "id": "object-position-names",
+      "input": {
+        "0": "0",
+        "1": "1",
+        "2": "2",
+        "01": "01",
+        "+1": "+1",
+        "-1": "-1",
+        "1.0": "1.0",
+        "0x10": "0x10",
+        "٠": "٠",
+        "18446744073709551616": "18446744073709551616"
+      },
+      "reads": [
+        {
+          "uri": "demo:/obj/0",
+          "value": "0"
+        },
+        {
+          "uri": "demo:/obj/1",
+          "value": "1"
+        },
+        {
+          "uri": "demo:/obj/2",
+          "value": "2"
+        },
+        {
+          "uri": "demo:/obj/01",
+          "value": "01"
+        },
+        {
+          "uri": "demo:/obj/+1",
+          "value": "+1"
+        },
+        {
+          "uri": "demo:/obj/-1",
+          "value": "-1"
+        },
+        {
+          "uri": "demo:/obj/1.0",
+          "value": "1.0"
+        },
+        {
+          "uri": "demo:/obj/0x10",
+          "value": "0x10"
+        },
+        {
+          "uri": "demo:/obj/٠",
+          "value": "٠"
+        },
+        {
+          "uri": "demo:/obj/18446744073709551616",
+          "value": "18446744073709551616"
+        }
+      ],
+      "expected": "valid"
+    },
+    {
+      "id": "optional",
+      "input": {
+        "flag": false,
+        "text": ""
+      },
+      "local": [
+        {
+          "path": "flag",
+          "type": "boolean",
+          "optional": true,
+          "value": false
+        },
+        {
+          "path": "text",
+          "type": "string",
+          "optional": true,
+          "value": ""
+        },
+        {
+          "path": "none",
+          "type": "string",
+          "optional": true,
+          "absent": true
+        },
+        {
+          "path": "flag",
+          "type": "string",
+          "optional": true,
+          "rejected": true
+        },
+        {
+          "path": "none",
+          "type": "string",
+          "optional": false,
+          "rejected": true
+        }
+      ],
+      "expected": "valid"
+    }
+  ],
+  "classifications": {
+    "empty": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "dot": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "parent": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "nul": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "linebreak": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "c0": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "del": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "c1-first": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "c1-last": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "nested": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "duplicate": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "nested-duplicate": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "dots": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "segments": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "text": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "nested-path": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "ordinary-strings": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "empty-text": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "empty-array": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "empty-object": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "empty-texts": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "key-bytes": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "utf8": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "raw-key": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "numeric-array": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "branches": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "buffer": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "million": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "arrays-63": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "arrays-64": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "arrays-65": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "objects-63": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "objects-64": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "objects-65": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "mixed-63": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "mixed-64": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "mixed-65": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "replace-at-limit": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "null-root": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "null-field": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "null-item": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "sparse": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "non-string-key": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "invalid-utf8": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "nested-infinity": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "integer-min": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "integer-below": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "integer-signed-max": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "integer-unsigned": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "integer-max": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "integer-above": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "float-nan": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "float-positive-infinity": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "float-negative-infinity": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "float-subnormal": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "float-largest": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "bool": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "mixed": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "nested-metrics": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "eq-order": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-nested-type": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-order-array": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-bool": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-classes": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-unicode": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-empty": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-absent": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-same-array": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-signed-zero": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "normalize-negative-zero": {
+      "status": "excluded",
+      "reason": "zerx preserves float bit identity and signed zero bits; equality treats -0.0 == 0.0"
+    },
+    "eq-nested-zero": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-zero-classes": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-width": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-buffer": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-buffer-order": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-buffer-array": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-buffer-text": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "eq-empty-buffer": {
+      "status": "implemented",
+      "reason": "P1 ZerxValue equality/hash vector"
+    },
+    "convert-float-int": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-string-int": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-u64-i64": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-neg-unsigned": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-fits": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-too-wide": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-fraction": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-negative-float": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-float-u8": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-float-u8-over": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-i64-min": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-i64-over": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-u64-over": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-exact": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-rounded": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-exact-above": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-u64-max": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "convert-int-float": {
+      "status": "deferred",
+      "reason": "P6 exact numeric Rust conversions are deferred"
+    },
+    "positions": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "object-position-names": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    },
+    "optional": {
+      "status": "excluded",
+      "reason": "Lattice URI/key/depth/metrics/local-position surface is outside the Z4 schema vectors"
+    }
+  }
+}

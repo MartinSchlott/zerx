@@ -1,29 +1,35 @@
-//! zerx — structured schema validation for Rust.
+//! zerx — compiled structural schema validation for Rust.
 
-mod delta;
+mod compiled;
+mod document;
 mod ecma_regex;
 mod error;
 mod json_schema;
 #[cfg(feature = "lua")]
 pub mod lua;
 mod numeric;
-mod policy;
 mod schema;
 mod types;
 mod value;
 mod value_de;
+mod vocabulary;
+#[cfg(test)]
+mod z4_tests;
 
+pub use compiled::{
+    CompiledSchema, Position, PossibleTypes, SchemaView, ValueType, MAX_NAVIGATION_ENTRIES,
+    MAX_NAVIGATION_WORK,
+};
+pub use document::{
+    from_value_schema, from_value_schema_with, ExportOptions, ImportOptions, DRAFT_2020_12,
+};
 pub use error::{ErrorCode, ZerxError};
-pub use json_schema::{from_json_schema, ExportOptions, DRAFT_2020_12};
+pub use json_schema::{from_json_schema, from_json_schema_with};
 #[cfg(feature = "lua")]
 pub use lua::{LuaTable, LuaValue};
-pub use policy::{
-    apply_type_transforms, from_json_schema_with, register_policy, ImportOptions, Policy,
-    RefResolver, SchemaTransform, TypeTransform,
-};
-pub use schema::{any, lazy, AnySchema, LazySchema, Modify, Schema, Validator, MAX_PARSE_DEPTH};
+pub use schema::{reference, Modify, Schema, Validator, MAX_PARSE_DEPTH};
 pub use types::{
-    array, discriminated_union, literal, object, record, tuple, union, ArraySchema,
+    any, array, discriminated_union, literal, object, record, tuple, union, AnySchema, ArraySchema,
     DiscriminatedUnionSchema, LiteralSchema, ObjectSchema, RecordSchema, TupleSchema, UnionSchema,
 };
 pub use types::{
@@ -35,3 +41,4 @@ pub use types::{
     UrlSchema,
 };
 pub use value::{Map, ZerxValue};
+pub use vocabulary::{FormatBinding, Vocabulary};

@@ -43,7 +43,10 @@ fn defaulted_number_value(lexeme: &str) -> ZerxValue {
     let mut document = serde_json::Map::new();
     document.insert("type".into(), "object".into());
     document.insert("properties".into(), Value::Object(properties));
-    let schema = from_json_schema(&Value::Object(document)).unwrap();
+    let schema = from_json_schema(&Value::Object(document))
+        .unwrap()
+        .compile()
+        .unwrap();
     let ZerxValue::Object(result) = schema.validate(&ZerxValue::Object(Map::new())).unwrap() else {
         panic!("expected object");
     };
@@ -89,7 +92,10 @@ fn import_embedded_retained_negative_zero_preserves_sign() {
     let mut document = serde_json::Map::new();
     document.insert("type".into(), "object".into());
     document.insert("properties".into(), Value::Object(properties));
-    let schema = from_json_schema(&Value::Object(document)).unwrap();
+    let schema = from_json_schema(&Value::Object(document))
+        .unwrap()
+        .compile()
+        .unwrap();
     let ZerxValue::Object(result) = schema
         .validate(&ZerxValue::Object(
             zerx_json_schema_arbitrary_precision_tests::Map::new(),
@@ -113,7 +119,10 @@ fn import_embedded_parsed_bare_negative_zero_upstream_limitation() {
     let mut root = serde_json::Map::new();
     root.insert("type".into(), "object".into());
     root.insert("properties".into(), Value::Object(properties));
-    let schema = from_json_schema(&Value::Object(root)).unwrap();
+    let schema = from_json_schema(&Value::Object(root))
+        .unwrap()
+        .compile()
+        .unwrap();
     let ZerxValue::Object(result) = schema
         .validate(&ZerxValue::Object(
             zerx_json_schema_arbitrary_precision_tests::Map::new(),
@@ -123,4 +132,75 @@ fn import_embedded_parsed_bare_negative_zero_upstream_limitation() {
         panic!("expected object");
     };
     assert!(matches!(result.get("n"), Some(ZerxValue::U64(0))));
+}
+
+#[test]
+fn fixture_feature_graph_enables_arbitrary_precision() {
+    // The isolated fixture graph must enable arbitrary_precision even when the
+    // root package's default graph does not. The shared src test asserts both
+    // halves by package name; this asserts the fixture-side capability directly.
+    assert!(Number::from_i128(i128::MIN).is_some());
+    assert!(Number::from_u128(u128::MAX).is_some());
+}
+
+#[test]
+fn fixture_import_embedded_hard_float_text_matches_std_and_payload() {
+    let lexemes = [
+        "2.291712365432881e-9",
+        "-2.291712365432881e-9",
+        "1.2345678901234567",
+        "1.2345678901234568",
+        "5e-324",
+        "2.2250738585072014e-308",
+        "1.7976931348623157e308",
+    ];
+    let payload_schema = from_json_schema(&json!({"type": "number"}))
+        .unwrap()
+        .compile()
+        .unwrap();
+    for lexeme in lexemes {
+        let expected = lexeme.parse::<f64>().unwrap();
+        for keyword in ["default", "const", "enum"] {
+            let text = if keyword == "enum" {
+                format!("{{\"enum\":[{lexeme}]}}")
+            } else {
+                format!("{{\"{keyword}\":{lexeme}}}")
+            };
+            let document: Value = serde_json::from_str(&text).unwrap();
+            let compiled = from_json_schema(&document).unwrap().compile().unwrap();
+            match keyword {
+                "default" => {
+                    let native = compiled.to_value_schema().unwrap();
+                    let ZerxValue::Object(map) = native else {
+                        panic!("expected object export");
+                    };
+                    let ZerxValue::F64(float) = map.get("default").unwrap() else {
+                        panic!("expected float default");
+                    };
+                    assert_eq!(float.to_bits(), expected.to_bits(), "{lexeme}");
+                }
+                "const" => {
+                    let native = compiled.to_value_schema().unwrap();
+                    let ZerxValue::Object(map) = native else {
+                        panic!("expected object export");
+                    };
+                    let ZerxValue::F64(float) = map.get("const").unwrap() else {
+                        panic!("expected float const");
+                    };
+                    assert_eq!(float.to_bits(), expected.to_bits(), "{lexeme}");
+                    assert!(compiled.check(&ZerxValue::F64(expected)).is_ok());
+                }
+                "enum" => {
+                    assert!(compiled.check(&ZerxValue::F64(expected)).is_ok());
+                }
+                _ => unreachable!(),
+            }
+        }
+        let parsed: Value = serde_json::from_str(lexeme).unwrap();
+        let payload = payload_schema.validate(&parsed).unwrap();
+        let ZerxValue::F64(float) = payload else {
+            panic!("expected float payload");
+        };
+        assert_eq!(float.to_bits(), expected.to_bits(), "{lexeme}");
+    }
 }

@@ -86,7 +86,7 @@ before removal.
 | `test` | `scripts/verify test` | all in-module tests with `lua` enabled | doctests, feature-off compile | ~7 s / <1 s | inner loop, `all` |
 | `test core` | `scripts/verify test core` | all in-module tests with `lua` disabled — proves the feature-off configuration compiles and passes | the `lua`-gated tests | cold cost close to `test`'s / <1 s warm | `all`, and any plan touching `#[cfg(feature = "lua")]` |
 | `import-ap` | `scripts/verify import-ap` | full in-module suite with `serde_json/arbitrary_precision` enabled in an isolated fixture, including generic payloads and Lua, plus feature integration tests | root doctests | cold cost close to `test`'s / <1 s warm | `all`, importer changes |
-| `api` | `scripts/verify api` | the `compile_fail` doctests — public builder types reject foreign methods | run-time behaviour | ~1 s / <1 s | `all`, and any plan changing the public API surface |
+| `api` | `scripts/verify api` | the `compile_fail` doctests — boolean and special-type builders reject foreign inherent validator methods | run-time behaviour | ~1 s / <1 s | `all`, and any plan changing the public API surface |
 | *(all)* | `scripts/verify all` | the six rows above, once each | — | ~15 s / ~2 s | pre-commit, final validation |
 
 `fmt` builds nothing, but like every gate it resolves the target directory, takes the lock and
@@ -124,16 +124,14 @@ the imported counterpart of the existing Lua missing-default case.
 | Area | Boundary | Concern | Perspectives |
 |---|---|---|---|
 | `value`, `value_de` | unit | `value-model` | indexed ordered map editing against a reference model, index invariants after mixed edits and large-object construction, borrowed iterator/accessor storage identity, semantic equality/hash conformance and representation identity, borrowed map-deserializer storage identity, pointer navigation and RFC conformance, exact numeric conversion, strict kinds, typed roundtrip and borrowed deserialization conformance, serde bridge round-trip, type mapping, reserved number protocol and ordinary-struct fidelity, numeric rounding, serialization failures, nesting and serializer-call bounds |
-| `schema` | unit | `schema-core` | modifier composition, parse flow, lazy & cyclic schemas, `MAX_PARSE_DEPTH` boundary |
-| `delta` | unit | `schema-core` | `parse_delta` and `replace` happy path, partial-update semantics, failure modes |
+| `compiled`, `schema`, shared acceptance | unit / concurrency / allocation | `schema-core` | explicit resolution and compiler defects, check/owned parse, defaults/strip/refine, depth and small-stack boundaries, thread sharing and arena release, payload move/copy instrumentation, bounded navigation/type projection and root equivalence |
 | `types` | unit | `types` | per-type happy & sad paths, validator boundaries (incl. class-sensitive `unique_items`, forced hash collisions and shared literal/const/enum equality), integer-only discriminator dispatch, special-type composition, builder-value depth bound |
 | `ecma_regex` | unit | `types` | ECMA-262 dialect conformance, intersection semantics, refusal classification, nesting bound |
-| `json_schema` | unit | `json-schema` | export/import round-trip, draft 2020-12 conformance, `$defs`/`$ref`, `strip_unknown`, `uniqueItems`, document depth bound, error paths |
+| `document`, JSON adapter, shared acceptance | unit / conformance | `json-schema` | exact native fixpoint, fallible JSON export, numeric/annotation fidelity, vocabulary/domain restrictions, format ownership/precedence, per-case refusal grammar/paths, progressing/non-progress cycles across import entries, classified mirrored consumer vectors |
 | numeric feature fixture | integration / feature contract | `json-schema`, `value-model` | actual `arbitrary_precision` activation, numeric payloads, malformed/overflow refusal, upstream negative-zero and unchecked integer limitations |
-| `policy` | unit | `policy` | pipeline composition, transform ordering, `sql` rewrites, deref, document depth bound, error propagation |
 | `error` | unit | `errors` | code taxonomy, path aggregation, JSON shape, `std::error::Error` propagation |
 | `lua` (feature-gated) | unit | `lua` | schema-directed validation, error precedence, feature contract |
-| doctests | compile-time | public API surface | negative type-safety of the builder types |
+| doctests | compile-time | public API surface | boolean and buffer/URI/URL/JSON/JSON-schema builders reject foreign type-specific methods |
 
 ## Rule for new tests
 
