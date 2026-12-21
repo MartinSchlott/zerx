@@ -148,3 +148,8 @@ Compatibility classifications: required plus default remains required; array abs
 Finalization updated only the declared documents, retired the policy concern, applied the four declared decision supersessions (preserving prior chains), moved the lazy limitation card to Done, and retained unrelated accepted cards. No new unresolved incidental defect was identified beyond the pre-existing ignored API example after the annotated-Any correction.
 
 Documentation verification: mechanical permanent-document invariants M1–M14 pass; local links, kanban skeleton and supersession edges checked. README and four migration Rust examples compiled and executed successfully via rustdoc against the accepted build; source API remained unchanged by the later fidelity correction. Functional gate results were reused rather than rerun for documentation. No release, push, tag or merge performed.
+
+
+## Durable compatibility inventory
+
+The full baseline ledger and individually reconciled hardening evidence are stored in [the compatibility appendix](PLAN_Z4_compiled_schemas_inventory.md). The appendix supplements the completion summary; closure labels alone are not coverage evidence.
