@@ -4,7 +4,7 @@
 
 - This concern owns bidirectional JSON Schema (Draft 2020-12): export from `Schema` and import back to `Schema`.
 - This concern owns the format markers (`buffer`, `record`, `json`, `jsonschema`, `uri`, `url`) that carry non-JSON types through pure-JSON tools.
-- This concern owns `$defs`/`$ref` tracking for shared/recursive subschemas and the memoised lazy placeholders that let cycles survive the roundtrip.
+- This concern owns `$defs`/`$ref` tracking for shared/recursive subschemas and the memoised lazy placeholders that let progressing cycles survive the roundtrip.
 
 ## Non-Goals
 
@@ -45,9 +45,10 @@
 ### Profile `zerx-json-schema-import`
 
 - The profile `zerx-json-schema-import`, version `3.2.7`, MUST mean the import rules of this file as released in zerx 3.2.7, applied by `from_json_schema` with no policy and no strip disposition.
+- The unreleased working tree MUST additionally apply the non-progress cycle rejection below; released profile 3.2.7 accepted those cycles. This stricter rule MUST take profile effect only in the later release that names it.
 - The profile identifier is a citation name and MUST NOT be used as a `$schema` URI.
 - A profile version MUST be the zerx release whose rules it names; a later release MUST NOT be assumed to implement a profile version until this section names that release.
-- A schema document conforms to the profile only when `from_json_schema` imports it without error; a document the import refuses is outside the profile, not partially supported.
+- A schema document conforms to the profile only when that release's `from_json_schema` imports it without error; a document that release's import refuses is outside the profile, not partially supported.
 - An assertion keyword MUST be consumed, vacuous or refused under *Assertion keyword coverage*; the refused applicators are listed under *Import fallibility and error codes*.
 - A keyword that is neither an assertion nor a reconstructed annotation MUST be carried as `meta` and MUST NOT affect validation.
 - The format markers MUST select kinds as stated under *Format-marker kind mapping*; `buffer` denotes raw bytes, a meaning generic JSON Schema validators do not share.
@@ -269,7 +270,12 @@
 - Every assertion sibling of `$ref`, `type` and the unsupported applicators included, MUST raise `IMPORT_UNSUPPORTED`; the `$ref` path reconstructs only the reference and annotations.
 - All `$ref`s to the same `$defs` id MUST share one `lazy` instance (clones share one resolution cell), so re-export emits a single `$defs` entry per id.
 - Structural errors in a referenced `$defs` entry MUST be surfaced during the import, before `from_json_schema` returns; the thunk MUST only clone an already-resolved schema and MUST NOT fail.
-- A self- or mutual-reference detected by the cycle guard MUST return the existing placeholder and NOT recurse.
+- A self- or mutual-reference detected during resolution MUST return the existing placeholder and NOT recurse; the completed import MUST still pass the cycle check below.
+- In the unreleased working tree, every reachable cycle of same-input edges alone MUST raise `IMPORT_UNSUPPORTED` before import returns, with a diagnostic identifying the cycle and failing schema path.
+- `$ref`, `anyOf`, `oneOf` and nullable wrappers MUST count as same-input edges; consumed object fields (optional included), array/tuple elements and record values MUST count as sub-value descent.
+- Every cycle MUST contain sub-value descent; a progressing alternative or descent above an inner same-input cycle MUST NOT exempt that cycle.
+- Only schema child positions consumed by the import MUST contribute edges; unused definitions and annotation, default and example payloads MUST NOT contribute edges.
+- Progressing recursive definitions MUST retain memoised placeholder resolution and the existing depth limits.
 
 ### Import fallibility and error codes
 

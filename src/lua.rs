@@ -1668,18 +1668,23 @@ mod tests {
 
     #[test]
     fn self_resolving_lazy_errors_instead_of_hanging() {
-        // A $ref cycle with no structural node in between resolves only to
-        // further lazies; validate_lua must stop with an error, as validate does.
+        // A lazy that resolves only to a clone of itself has no structural node
+        // in between; validate_lua must stop with an error, as validate does.
+        // It is built directly because import now refuses such a non-progressing
+        // reference cycle.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let doc =
-                serde_json::json!({"$defs": {"S": {"$ref": "#/$defs/S"}}, "$ref": "#/$defs/S"});
-            let schema = crate::from_json_schema(&doc).unwrap();
-            let _ = tx.send(
-                schema
-                    .validate_lua(&LuaValue::Integer(1))
-                    .map_err(|e| e.code),
-            );
+            let cell: std::rc::Rc<std::cell::RefCell<Option<Schema>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
+            let captured = cell.clone();
+            let schema: Schema =
+                lazy(move || captured.borrow().clone().unwrap_or_else(|| any().into())).into();
+            *cell.borrow_mut() = Some(schema.clone());
+            let result = schema
+                .validate_lua(&LuaValue::Integer(1))
+                .map_err(|e| e.code);
+            cell.borrow_mut().take();
+            let _ = tx.send(result);
         });
         let result = rx
             .recv_timeout(std::time::Duration::from_secs(10))

@@ -44,6 +44,7 @@
 
 - `from_json_schema_with` MUST apply transforms in this fixed order: (1) deref transform (if a resolver is provided), (2) policy schema transforms, (3) caller schema transforms, (4) core import walk (`from_json_schema_inner`, carrying the unknown-property disposition), (5) policy type transforms, (6) caller type transforms.
 - The deref transform MUST be applied before policy and caller schema transforms.
+- Every options, policy and resolver path MUST apply the core import's cycle rejection to its transformed document, as specified for the unreleased working tree in `json-schema`; caller options MUST NOT bypass it.
 
 ### Schema transform ordering
 

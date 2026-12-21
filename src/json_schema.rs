@@ -784,7 +784,9 @@ pub(crate) fn from_json_schema_inner(
     // and the walk recurses: neither may run on an unbounded raw `Value`.
     check_import_document_depth(value)?;
     let ctx = ImportContext::new(value, strip_unknown);
-    import_value(value, &ctx, &[])
+    let schema = import_value(value, &ctx, &[])?;
+    ctx.check_reference_cycles()?;
+    Ok(schema)
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,6 +1254,152 @@ fn evaluate_enum_siblings(
 // ImportContext — $defs table + lazy memoisation + cycle guard
 // ---------------------------------------------------------------------------
 
+/// Same-input schema-child edges the import walk actually traverses, recorded
+/// as it walks. A cycle of same-input edges alone never descends into a
+/// sub-value, so a recursive schema carrying one can never finish validating a
+/// finite value: it must be refused at import rather than left to exhaust the
+/// parse depth on the first value. Object properties (optional included), array
+/// and tuple elements and record values are progress edges and are not
+/// recorded; `$ref`, `anyOf`/`oneOf` members and the nullable-collapse members
+/// stay at the same value and are. Only nodes the walk consumes enter the
+/// graph, so unused definitions and annotation, default and example payloads
+/// contribute no edge.
+#[derive(Default)]
+struct ImportGraph {
+    paths: Vec<Vec<String>>,
+    index: HashMap<Vec<String>, usize>,
+    /// Per node, the nodes its same-input child edges reach.
+    non_progress: Vec<Vec<usize>>,
+}
+
+impl ImportGraph {
+    /// Node index for a schema path, creating it on first sight. The walk is the
+    /// only caller, so each path it owns names one schema position; `$defs`
+    /// entries use the canonical `["$defs", id]` path and therefore share one
+    /// node however many `$ref`s reach them.
+    fn node(&mut self, path: &[String]) -> usize {
+        if let Some(&idx) = self.index.get(path) {
+            return idx;
+        }
+        let idx = self.paths.len();
+        self.paths.push(path.to_vec());
+        self.index.insert(path.to_vec(), idx);
+        self.non_progress.push(Vec::new());
+        idx
+    }
+
+    /// Records one same-input child edge. A `$ref` to an already-resolved
+    /// definition still records its edge, so a completed definition never
+    /// hides the edges that enter it.
+    fn add_non_progress(&mut self, from: &[String], to: &[String]) {
+        let from_idx = self.node(from);
+        let to_idx = self.node(to);
+        if !self.non_progress[from_idx].contains(&to_idx) {
+            self.non_progress[from_idx].push(to_idx);
+        }
+    }
+
+    /// First same-input cycle as `(closing source, cycle nodes)`, found by an
+    /// iterative three-colour DFS over every recorded node: every recorded node
+    /// is reachable from the root through some consumed edge, so a cycle after
+    /// a descent is as fatal as one at the root. `None` when the same-input
+    /// subgraph is acyclic. The DFS is iterative because a shared definition
+    /// chain may be deeper than the remaining stack.
+    fn find_non_progress_cycle(&self) -> Option<(usize, Vec<usize>)> {
+        const WHITE: u8 = 0;
+        const GRAY: u8 = 1;
+        const BLACK: u8 = 2;
+        let mut color = vec![WHITE; self.paths.len()];
+        for start in 0..self.paths.len() {
+            if color[start] != WHITE {
+                continue;
+            }
+            color[start] = GRAY;
+            let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+            while let Some(&(node, next)) = stack.last() {
+                if next < self.non_progress[node].len() {
+                    stack.last_mut().expect("non-empty DFS stack").1 += 1;
+                    let target = self.non_progress[node][next];
+                    match color[target] {
+                        WHITE => {
+                            color[target] = GRAY;
+                            stack.push((target, 0));
+                        }
+                        GRAY => {
+                            // `target` is still on the stack, so the stack slice
+                            // from `target` to `node` plus this edge is a cycle.
+                            let from = stack
+                                .iter()
+                                .position(|&(n, _)| n == target)
+                                .expect("a grey node is on the DFS stack");
+                            let cycle = stack[from..].iter().map(|&(n, _)| n).collect();
+                            return Some((node, cycle));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    color[node] = BLACK;
+                    stack.pop();
+                }
+            }
+        }
+        None
+    }
+}
+
+/// JSON Pointer escape for one path segment (RFC 6901).
+fn pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+fn format_schema_path(path: &[String]) -> String {
+    if path.is_empty() {
+        return "#".to_owned();
+    }
+    let mut out = String::from("#");
+    for segment in path {
+        out.push('/');
+        out.push_str(&pointer_segment(segment));
+    }
+    out
+}
+
+fn schema_def_path(id: &str) -> Vec<String> {
+    vec!["$defs".to_string(), id.to_string()]
+}
+
+/// A same-input cycle is unimportable: no finite value can finish validating
+/// against it. The message names the reference cycle; `path` is the schema node
+/// whose same-input edge closes it.
+fn import_reference_cycle_error(graph: &ImportGraph, closing: usize, cycle: &[usize]) -> ZerxError {
+    let defs: Vec<&[String]> = cycle
+        .iter()
+        .map(|&node| graph.paths[node].as_slice())
+        .filter(|path| path.len() == 2 && path[0] == "$defs")
+        .collect();
+    let mut chain: Vec<String> = if defs.is_empty() {
+        // A cycle returns through a `$ref` to a `$defs` entry; keep a full-path
+        // fallback so the diagnostic stays truthful if that ever changes.
+        cycle
+            .iter()
+            .map(|&node| format_schema_path(&graph.paths[node]))
+            .collect()
+    } else {
+        defs.iter().map(|path| format_schema_path(path)).collect()
+    };
+    if let Some(first) = chain.first().cloned() {
+        chain.push(first);
+    }
+    ZerxError::new(
+        ErrorCode::IMPORT_UNSUPPORTED,
+        format!(
+            "reference cycle without sub-value progress: {}; every recursive reference cycle must descend through an object property, array item, tuple element or record value",
+            chain.join(" -> ")
+        ),
+    )
+    .at(graph.paths[closing].clone())
+}
+
 pub(crate) struct ImportContext {
     defs: serde_json::Map<String, serde_json::Value>,
     resolved: Rc<RefCell<HashMap<String, Schema>>>,
@@ -1259,6 +1407,7 @@ pub(crate) struct ImportContext {
     importing: RefCell<HashSet<String>>,
     strip_unknown: bool,
     depth: std::cell::Cell<usize>,
+    graph: RefCell<ImportGraph>,
 }
 
 impl ImportContext {
@@ -1275,6 +1424,25 @@ impl ImportContext {
             importing: RefCell::new(HashSet::new()),
             strip_unknown,
             depth: std::cell::Cell::new(0),
+            graph: RefCell::new(ImportGraph::default()),
+        }
+    }
+
+    /// Records a consumed child that validates the identical value (`$ref`, a
+    /// union member, a nullable-collapse member). Progress children — object
+    /// properties, array and tuple elements, record values — are not recorded.
+    fn note_non_progress_edge(&self, from: &[String], to: &[String]) {
+        self.graph.borrow_mut().add_non_progress(from, to);
+    }
+
+    /// Refuse a consumed schema whose same-input children form a cycle. Runs
+    /// once the walk has succeeded, so malformed references and depth refusals
+    /// keep their existing errors and the graph holds only consumed nodes.
+    fn check_reference_cycles(&self) -> Result<(), ZerxError> {
+        let graph = self.graph.borrow();
+        match graph.find_non_progress_cycle() {
+            Some((closing, cycle)) => Err(import_reference_cycle_error(&graph, closing, &cycle)),
+            None => Ok(()),
         }
     }
 
@@ -1322,7 +1490,7 @@ impl ImportContext {
 
         self.importing.borrow_mut().insert(id.to_string());
         let node = self.defs.get(id).unwrap().clone();
-        let def_path = vec!["$defs".to_string(), id.to_string()];
+        let def_path = schema_def_path(id);
         let s = import_value(&node, self, &def_path)?;
         self.resolved.borrow_mut().insert(id.to_string(), s);
         self.importing.borrow_mut().remove(id);
@@ -1843,6 +2011,9 @@ fn import_ref_step(
             .at(path.to_vec()));
         }
         let id = decode_defs_ref(&ref_str["#/$defs/".len()..], path)?;
+        // A `$ref` stays at the same value; record the edge before resolving so
+        // an already-resolved definition cannot hide the edge that enters it.
+        ctx.note_non_progress_edge(path, &schema_def_path(&id));
         *base = Some(ctx.ref_schema(&id, path)?);
         consumed.insert("$ref".to_string());
     }
@@ -1874,6 +2045,10 @@ fn import_nullable_collapse_step(
                 child_path.push("anyOf".to_string());
                 child_path.push(other_i.to_string());
                 let other = import_value(&any_of_arr[other_i], ctx, &child_path)?;
+                // Both members sit at the same value as the nullable node; the
+                // collapse adds a wrapper, not a sub-value descent.
+                ctx.note_non_progress_edge(path, &null_path);
+                ctx.note_non_progress_edge(path, &child_path);
                 if let Some(outer) = spec {
                     for (i, member) in any_of_arr.iter().enumerate() {
                         ensure_member_within(member, &outer, "anyOf", i, path)?;
@@ -1923,6 +2098,8 @@ fn import_union_step(
             child_path.push(kw.to_string());
             child_path.push(i.to_string());
             variants.push(import_value(v, ctx, &child_path)?);
+            // A union variant applies to the identical value: same-input edge.
+            ctx.note_non_progress_edge(path, &child_path);
         }
 
         if let Some(outer) = spec {
@@ -6667,5 +6844,539 @@ mod tests {
         let native: Schema = array(any()).into();
         let exported = native.to_json_schema();
         assert_eq!(j(exported.clone()).to_json_schema(), exported);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Non-progressing reference cycles
+    // ---------------------------------------------------------------------------
+
+    // Reference cases mirrored from the read-only Lattice vector file
+    // (`spec/vectors/schema.json`), embedded here so the test has no test-time
+    // dependency on that repository.
+    fn rejected_reference_cases() -> Vec<(
+        &'static str,
+        serde_json::Value,
+        &'static str,
+        Vec<&'static str>,
+    )> {
+        vec![
+            (
+                "recursion-self",
+                serde_json::json!({
+                    "$defs": {"a": {"$ref": "#/$defs/a"}},
+                    "$ref": "#/$defs/a"
+                }),
+                "#/$defs/a -> #/$defs/a",
+                vec!["$defs", "a"],
+            ),
+            (
+                "recursion-mutual",
+                serde_json::json!({
+                    "$defs": {
+                        "a": {"$ref": "#/$defs/b"},
+                        "b": {"$ref": "#/$defs/a"}
+                    },
+                    "$ref": "#/$defs/a"
+                }),
+                "#/$defs/a -> #/$defs/b -> #/$defs/a",
+                vec!["$defs", "b"],
+            ),
+            (
+                "recursion-oneOf",
+                serde_json::json!({
+                    "$defs": {
+                        "a": {"oneOf": [{"type": "integer"}, {"$ref": "#/$defs/a"}]}
+                    },
+                    "$ref": "#/$defs/a"
+                }),
+                "#/$defs/a -> #/$defs/a",
+                vec!["$defs", "a", "oneOf", "1"],
+            ),
+            (
+                "recursion-anyOf",
+                serde_json::json!({
+                    "$defs": {
+                        "a": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/a"}]}
+                    },
+                    "$ref": "#/$defs/a"
+                }),
+                "#/$defs/a -> #/$defs/a",
+                vec!["$defs", "a", "anyOf", "1"],
+            ),
+            (
+                "recursion-mixed",
+                serde_json::json!({
+                    "$defs": {
+                        "a": {
+                            "anyOf": [
+                                {"type": "array", "items": {"$ref": "#/$defs/a"}},
+                                {"$ref": "#/$defs/b"}
+                            ]
+                        },
+                        "b": {"$ref": "#/$defs/a"}
+                    },
+                    "$ref": "#/$defs/a"
+                }),
+                "#/$defs/a -> #/$defs/b -> #/$defs/a",
+                vec!["$defs", "b"],
+            ),
+        ]
+    }
+
+    fn accepted_reference_cases() -> Vec<(
+        &'static str,
+        serde_json::Value,
+        Vec<serde_json::Value>,
+        Vec<serde_json::Value>,
+    )> {
+        vec![
+            (
+                "recursion-mutual-field",
+                serde_json::json!({
+                    "$defs": {
+                        "a": {"$ref": "#/$defs/b"},
+                        "b": {
+                            "type": "object",
+                            "properties": {"next": {"$ref": "#/$defs/a"}}
+                        }
+                    },
+                    "$ref": "#/$defs/a"
+                }),
+                vec![serde_json::json!({}), serde_json::json!({"next": {}})],
+                vec![serde_json::json!({"next": 1})],
+            ),
+            (
+                "recursion-shared",
+                serde_json::json!({
+                    "$defs": {
+                        "a": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"$ref": "#/$defs/b"},
+                                "y": {"$ref": "#/$defs/b"}
+                            },
+                            "required": ["x", "y"]
+                        },
+                        "b": {"type": "integer"}
+                    },
+                    "$ref": "#/$defs/a"
+                }),
+                vec![serde_json::json!({"x": 1, "y": 2})],
+                vec![serde_json::json!({"x": 1, "y": "2"})],
+            ),
+            (
+                "tree",
+                serde_json::json!({
+                    "$defs": {
+                        "node": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "children": {
+                                    "type": "array",
+                                    "items": {"$ref": "#/$defs/node"}
+                                }
+                            },
+                            "required": ["name", "children"]
+                        }
+                    },
+                    "$ref": "#/$defs/node"
+                }),
+                vec![serde_json::json!({
+                    "name": "a",
+                    "children": [{"name": "b", "children": []}]
+                })],
+                vec![serde_json::json!({
+                    "name": "a",
+                    "children": [{}]
+                })],
+            ),
+        ]
+    }
+
+    fn assert_reference_cycle_rejected(
+        doc: &serde_json::Value,
+        expected_chain: &str,
+        expected_path: &[&str],
+        label: &str,
+    ) {
+        let err = from_json_schema(doc)
+            .expect_err("a non-progressing reference cycle must be refused at import");
+        assert_eq!(err.code, ErrorCode::IMPORT_UNSUPPORTED, "{label}");
+        assert!(
+            err.message.contains("reference cycle"),
+            "{label}: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains(expected_chain),
+            "{label}: expected {expected_chain:?} in {}",
+            err.message
+        );
+        assert_eq!(
+            err.path,
+            expected_path
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            "{label}"
+        );
+    }
+
+    #[test]
+    fn non_progressing_reference_cycles_are_rejected_at_import() {
+        for (name, doc, chain, path) in rejected_reference_cases() {
+            assert_reference_cycle_rejected(&doc, chain, &path, name);
+        }
+    }
+
+    #[test]
+    fn progressing_recursive_reference_cases_are_accepted() {
+        for (name, doc, valid, invalid) in accepted_reference_cases() {
+            let schema = from_json_schema(&doc).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for value in valid {
+                assert!(
+                    schema.validate(&value).is_ok(),
+                    "{name}: expected valid payload {value}"
+                );
+            }
+            for value in invalid {
+                assert!(
+                    schema.validate(&value).is_err(),
+                    "{name}: expected invalid payload {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_import_entry_shares_reference_cycle_rejection_and_progressing_support() {
+        let resolver: RefResolver = std::sync::Arc::new(|r: &str| {
+            Err(ZerxError::new(
+                ErrorCode::IMPORT_MALFORMED,
+                format!("document-local ref `{r}` reached the external resolver"),
+            ))
+        });
+        let rejected = rejected_reference_cases();
+        let accepted = accepted_reference_cases();
+        let options = vec![
+            ("explicit-default", ImportOptions::default()),
+            (
+                "strip-unknown",
+                ImportOptions {
+                    strip_unknown: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "sql-policy",
+                ImportOptions {
+                    policy: Some("sql".to_owned()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "policy-strip-deref",
+                ImportOptions {
+                    policy: Some("sql".to_owned()),
+                    strip_unknown: true,
+                    deref: Some(resolver),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (entry, opts) in &options {
+            for (name, doc, chain, path) in &rejected {
+                let label = format!("{entry}/{name}");
+                let err = crate::from_json_schema_with(doc, opts)
+                    .expect_err("cycle must be refused through every import entry");
+                assert_eq!(err.code, ErrorCode::IMPORT_UNSUPPORTED, "{label}");
+                assert!(
+                    err.message.contains("reference cycle") && err.message.contains(chain),
+                    "{label}: {}",
+                    err.message
+                );
+                assert_eq!(
+                    err.path,
+                    path.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    "{label}"
+                );
+            }
+            for (name, doc, valid, invalid) in &accepted {
+                let label = format!("{entry}/{name}");
+                let schema = crate::from_json_schema_with(doc, opts)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                for value in valid {
+                    assert!(
+                        schema.validate(value).is_ok(),
+                        "{label}: expected valid payload {value}"
+                    );
+                }
+                for value in invalid {
+                    assert!(
+                        schema.validate(value).is_err(),
+                        "{label}: expected invalid payload {value}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn descent_above_an_inner_self_cycle_is_rejected() {
+        let doc = serde_json::json!({
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/a"}},
+            "$defs": {
+                "a": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/a"}]}
+            }
+        });
+        assert_reference_cycle_rejected(
+            &doc,
+            "#/$defs/a -> #/$defs/a",
+            &["$defs", "a", "anyOf", "1"],
+            "descent-above-inner-self-cycle",
+        );
+    }
+
+    #[test]
+    fn progressing_containers_break_the_cycle() {
+        let optional = serde_json::json!({
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "properties": {"next": {"$ref": "#/$defs/node"}}
+                }
+            },
+            "$ref": "#/$defs/node"
+        });
+        let optional = from_json_schema(&optional).unwrap();
+        assert!(optional.validate(&serde_json::json!({})).is_ok());
+        assert!(optional.validate(&serde_json::json!({"next": {}})).is_ok());
+        assert!(optional.validate(&serde_json::json!({"next": 1})).is_err());
+
+        let arrays = serde_json::json!({
+            "$defs": {
+                "a": {"type": "array", "items": {"$ref": "#/$defs/a"}}
+            },
+            "$ref": "#/$defs/a"
+        });
+        let arrays = from_json_schema(&arrays).unwrap();
+        assert!(arrays.validate(&serde_json::json!([])).is_ok());
+        assert!(arrays.validate(&serde_json::json!([[]])).is_ok());
+        assert!(arrays.validate(&serde_json::json!([[], []])).is_ok());
+        assert!(arrays.validate(&serde_json::json!([1])).is_err());
+
+        let tuples = serde_json::json!({
+            "$defs": {
+                "list": {
+                    "type": "array",
+                    "prefixItems": [
+                        {"type": "integer"},
+                        {
+                            "anyOf": [
+                                {"type": "null"},
+                                {"$ref": "#/$defs/list"}
+                            ]
+                        }
+                    ],
+                    "items": false
+                }
+            },
+            "$ref": "#/$defs/list"
+        });
+        let tuples = from_json_schema(&tuples).unwrap();
+        assert!(tuples.validate(&serde_json::json!([1, null])).is_ok());
+        assert!(tuples.validate(&serde_json::json!([1, [2, null]])).is_ok());
+        assert!(tuples.validate(&serde_json::json!([1, 2])).is_err());
+
+        let records = serde_json::json!({
+            "$defs": {
+                "a": {
+                    "type": "object",
+                    "format": "record",
+                    "additionalProperties": {"$ref": "#/$defs/a"}
+                }
+            },
+            "$ref": "#/$defs/a"
+        });
+        let records = from_json_schema(&records).unwrap();
+        assert!(records.validate(&serde_json::json!({})).is_ok());
+        assert!(records.validate(&serde_json::json!({"x": {}})).is_ok());
+        assert!(records
+            .validate(&serde_json::json!({"x": {"y": {}}}))
+            .is_ok());
+        assert!(records.validate(&serde_json::json!({"x": 1})).is_err());
+    }
+
+    #[test]
+    fn nullable_wrappers_stay_same_input_and_progressing_nullable_recursion_is_accepted() {
+        let root_wrapper = serde_json::json!({
+            "anyOf": [{"$ref": "#/$defs/a"}, {"type": "null"}],
+            "$defs": {
+                "a": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/a"}]}
+            }
+        });
+        assert_reference_cycle_rejected(
+            &root_wrapper,
+            "#/$defs/a -> #/$defs/a",
+            &["$defs", "a", "anyOf", "1"],
+            "nullable-root-over-self-cycle",
+        );
+
+        let collapsed_self = serde_json::json!({
+            "$defs": {
+                "a": {"anyOf": [{"$ref": "#/$defs/a"}, {"type": "null"}]}
+            },
+            "$ref": "#/$defs/a"
+        });
+        assert_reference_cycle_rejected(
+            &collapsed_self,
+            "#/$defs/a -> #/$defs/a",
+            &["$defs", "a", "anyOf", "0"],
+            "collapsed-nullable-self-cycle",
+        );
+
+        let nullable_type_array = serde_json::json!({
+            "$defs": {
+                "a": {
+                    "type": ["object", "null"],
+                    "properties": {"next": {"$ref": "#/$defs/a"}}
+                }
+            },
+            "$ref": "#/$defs/a"
+        });
+        let schema = from_json_schema(&nullable_type_array).unwrap();
+        assert!(schema.validate(&serde_json::Value::Null).is_ok());
+        assert!(schema.validate(&serde_json::json!({})).is_ok());
+        assert!(schema.validate(&serde_json::json!({"next": null})).is_ok());
+        assert!(schema.validate(&serde_json::json!({"next": 1})).is_err());
+
+        let nullable_collapse = serde_json::json!({
+            "$defs": {
+                "a": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {"next": {"$ref": "#/$defs/a"}}
+                        },
+                        {"type": "null"}
+                    ]
+                }
+            },
+            "$ref": "#/$defs/a"
+        });
+        let schema = from_json_schema(&nullable_collapse).unwrap();
+        assert!(schema.validate(&serde_json::json!({})).is_ok());
+        assert!(schema.validate(&serde_json::json!({"next": {}})).is_ok());
+        assert!(schema.validate(&serde_json::json!({"next": null})).is_ok());
+        assert!(schema.validate(&serde_json::json!({"next": 1})).is_err());
+    }
+
+    #[test]
+    fn escaped_reference_ids_preserve_cycle_diagnostics() {
+        let accepted = serde_json::json!({
+            "$defs": {"a/b~c": {"type": "integer"}},
+            "$ref": "#/$defs/a~1b~0c"
+        });
+        let schema = from_json_schema(&accepted).unwrap();
+        assert!(schema.validate(&serde_json::json!(1)).is_ok());
+        assert!(schema.validate(&serde_json::json!("x")).is_err());
+
+        let rejected = serde_json::json!({
+            "$defs": {"a/b~c": {"$ref": "#/$defs/a~1b~0c"}},
+            "$ref": "#/$defs/a~1b~0c"
+        });
+        assert_reference_cycle_rejected(
+            &rejected,
+            "#/$defs/a~1b~0c -> #/$defs/a~1b~0c",
+            &["$defs", "a/b~c"],
+            "escaped-self-cycle",
+        );
+    }
+
+    #[test]
+    fn shared_dag_references_are_accepted_and_completed_definitions_do_not_hide_cycles() {
+        let shared = serde_json::json!({
+            "$defs": {
+                "shared": {
+                    "type": "object",
+                    "properties": {"value": {"type": "integer"}},
+                    "required": ["value"]
+                }
+            },
+            "type": "object",
+            "properties": {
+                "left": {"$ref": "#/$defs/shared"},
+                "right": {"$ref": "#/$defs/shared"}
+            },
+            "required": ["left", "right"]
+        });
+        let schema = from_json_schema(&shared).unwrap();
+        assert!(schema
+            .validate(&serde_json::json!({"left": {"value": 1}, "right": {"value": 2}}))
+            .is_ok());
+        assert!(schema
+            .validate(&serde_json::json!({"left": {"value": 1}, "right": {"value": "2"}}))
+            .is_err());
+
+        let repeated_union_ref = serde_json::json!({
+            "$defs": {"a": {"type": "integer"}},
+            "anyOf": [{"$ref": "#/$defs/a"}, {"$ref": "#/$defs/a"}]
+        });
+        let schema = from_json_schema(&repeated_union_ref).unwrap();
+        assert!(schema.validate(&serde_json::json!(1)).is_ok());
+        assert!(schema.validate(&serde_json::json!("x")).is_err());
+
+        // The first property resolves both definitions; the second reference to
+        // the already-completed definition must not conceal the cycle among them.
+        let hidden = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "first": {"$ref": "#/$defs/a"},
+                "second": {"$ref": "#/$defs/b"}
+            },
+            "$defs": {
+                "a": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/b"}]},
+                "b": {"$ref": "#/$defs/a"}
+            }
+        });
+        assert_reference_cycle_rejected(
+            &hidden,
+            "#/$defs/a -> #/$defs/b -> #/$defs/a",
+            &["$defs", "b"],
+            "completed-definition-cycle",
+        );
+    }
+
+    #[test]
+    fn annotation_payloads_vacuous_keywords_and_unused_definitions_add_no_edges() {
+        let doc = serde_json::json!({
+            "$defs": {
+                "unused": {"$ref": "#/$defs/unused"},
+                "also-unused": {
+                    "anyOf": [{"$ref": "#/$defs/also-unused"}, {"type": "integer"}]
+                }
+            },
+            "type": "integer",
+            "default": {"$ref": "#/$defs/unused"},
+            "examples": [{"anyOf": [{"$ref": "#/$defs/unused"}]}],
+            "x-note": {"$ref": "#/$defs/also-unused"}
+        });
+        let schema = from_json_schema(&doc).unwrap();
+        assert!(schema.validate(&serde_json::json!(1)).is_ok());
+        assert!(schema.validate(&serde_json::json!("1")).is_err());
+
+        // Keywords a declared type makes vacuous are not consumed, so their
+        // payloads are no schema edge either.
+        let vacuous = serde_json::json!({
+            "$defs": {"cycle": {"$ref": "#/$defs/cycle"}},
+            "type": "string",
+            "properties": {"x": {"$ref": "#/$defs/cycle"}},
+            "items": {"$ref": "#/$defs/cycle"}
+        });
+        let schema = from_json_schema(&vacuous).unwrap();
+        assert!(schema.validate(&serde_json::json!("ok")).is_ok());
+        assert!(schema.validate(&serde_json::json!(1)).is_err());
     }
 }

@@ -628,16 +628,28 @@ mod tests {
 
     #[test]
     fn parse_delta_self_resolving_lazy_errors_instead_of_hanging() {
-        // A $ref cycle with no structural node in between resolves only to
-        // further lazies; navigation must stop with an error, as validate does.
-        let doc = serde_json::json!({"$defs": {"S": {"$ref": "#/$defs/S"}}, "$ref": "#/$defs/S"});
-        let schema = crate::from_json_schema(&doc).unwrap();
+        // A lazy that resolves only to a clone of itself has no structural node
+        // in between; navigation must stop with an error, as validate does. It
+        // is built directly because import now refuses such a non-progressing
+        // reference cycle.
+        let cell: std::rc::Rc<std::cell::RefCell<Option<Schema>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let captured = cell.clone();
+        let schema: Schema = lazy(move || {
+            captured
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| any_schema().into())
+        })
+        .into();
+        *cell.borrow_mut() = Some(schema.clone());
         let err = schema.parse_delta("/a", &1i32).unwrap_err();
         assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
         assert_eq!(
             schema.validate(&1i32).unwrap_err().code,
             ErrorCode::PARSE_DEPTH_EXCEEDED
         );
+        cell.borrow_mut().take();
     }
 
     #[test]
