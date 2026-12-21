@@ -1,6 +1,6 @@
 # Migration to zerx 4 (unreleased)
 
-These notes describe delivered runtime and native Rust APIs on `zerx-4`. Package version metadata is unchanged until concept closeout. Native Rust traits/derive are included; this is not a release announcement. The historical 3.3.0 import profile does not describe these semantics.
+These notes describe delivered runtime and native Rust APIs on `zerx-4`. Package version metadata is 4.0.0 after concept closeout. Native Rust traits/derive are included; this is not a release announcement. The historical 3.3.0 import profile does not describe these semantics.
 
 ## Build, compile, check and parse
 

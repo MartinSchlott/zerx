@@ -76,3 +76,4 @@ None.
 - `D-compiled-schema-execution`
 - `D-operation-specific-strictness`
 - `D-buffer-fidelity`
+- `D-semantic-value-equality`

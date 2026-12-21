@@ -82,3 +82,6 @@ None.
 - `D-buffer-fidelity`
 - `D-result-only-lossless-export`
 - `D-serde-foundation`
+- `D-semantic-value-equality`
+- `D-native-type-conversion`
+- `D-stable-definition-names`

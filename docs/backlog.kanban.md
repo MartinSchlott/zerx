@@ -50,14 +50,15 @@ id: zrx9backlog0col0backlog1
 
 Ideas that have been considered and are ready to be picked up.
 
-### Built-in OpenAPI import policy
+### OpenAPI schema ingestion
 
 id: {new}
 priority: none
 
-Deferred from CONCEPT_zerx_foundation (scope boundary). The policy pipeline and
-`register_policy` already support out-of-tree policies; only the `sql` policy
-ships built-in for v1. An OpenAPI policy would join `sql` as a second built-in.
+Deferred from CONCEPT_zerx_foundation. The former policy registry and built-in SQL
+transform were removed in zerx 4. This remains an ingestion idea, with no global
+policy hook or implementation promised; a future design must use the current
+native-document and restrictive-vocabulary boundaries.
 
 ### Enforce `exclusiveMinimum`/`exclusiveMaximum`/`multipleOf`/`minProperties`/`maxProperties`
 

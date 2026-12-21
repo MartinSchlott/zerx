@@ -123,3 +123,5 @@ None.
 
 - `D-serde-value-model`
 - `D-buffer-fidelity`
+- `D-semantic-value-equality`
+- `D-native-type-conversion`

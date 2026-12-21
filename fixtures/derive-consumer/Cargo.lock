@@ -132,7 +132,7 @@ checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
 
 [[package]]
 name = "zerx"
-version = "3.3.0"
+version = "4.0.0"
 dependencies = [
  "regex",
  "serde",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "zerx-derive"
-version = "3.3.0"
+version = "4.0.0"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -100,3 +100,5 @@ None.
 - `D-compiled-schema-execution`
 - `D-operation-specific-strictness`
 - `D-result-only-lossless-export`
+- `D-graph-sharing-schema-views`
+- `D-conservative-schema-projection`

@@ -59,6 +59,41 @@ This file lists the project's binding design decisions. Entries are normative an
 **Consequence:** Every assertion keyword on an imported node MUST be enforced by the reconstruction, vacuous for the node's declared type, or refused; `meta` MUST carry only non-assertion keys. A deliberate narrowing, which accepts less than the source, MAY exist only where `docs/architecture/json-schema.md` names it.
 **Scope:** docs/architecture/json-schema.md
 
+### D-semantic-value-equality
+
+**Decision:** We use one integer-class-sensitive semantic comparison across value equality and schema membership, not representation equality or cross-class numeric coercion.
+**Rationale:** Native consumers require consistent equality independently of integer storage width and object insertion order.
+**Consequence:** New membership and uniqueness operations MUST reuse the semantic relation; representation-sensitive assertions MUST use identity.
+**Scope:** docs/architecture/value-model.md, docs/architecture/types.md, docs/architecture/rust-types.md
+
+### D-native-type-conversion
+
+**Decision:** We derive native schema documents and conversions together, not a schema-only derive paired with an implicit serde blanket.
+**Rationale:** The owner-approved native field contract must agree across description, output and input, including contextual optional fields.
+**Consequence:** Native field behavior MUST remain trait-driven; serde adaptation MUST remain explicit at the foreign-type boundary.
+**Scope:** docs/architecture/rust-types.md, docs/architecture/value-model.md
+
+### D-stable-definition-names
+
+**Decision:** We compose public definition names from declared names and stable argument identities, not runtime Rust type-name strings or encounter-order numbering.
+**Rationale:** Reusable public documents require deterministic generic names and diagnosable declaration collisions across modules.
+**Consequence:** Description MUST retain collision provenance without using it as an implicit public namespace; naming rules belong to `docs/architecture/rust-types.md`.
+**Scope:** docs/architecture/rust-types.md
+
+### D-graph-sharing-schema-views
+
+**Decision:** We navigate with graph-sharing entry-set views, not reconstructed documents or synthetic executable child schemas.
+**Rationale:** The accepted subvalue interface must preserve reference context without recompilation or inventing transformation semantics.
+**Consequence:** Views MUST retain their original graph and vocabulary; their query-only capability boundary belongs to `docs/architecture/schema-core.md`.
+**Scope:** docs/architecture/schema-core.md
+
+### D-conservative-schema-projection
+
+**Decision:** We use bounded conservative subvalue projection, not exact existential projection or inherited parent exclusivity.
+**Rationale:** Owner-accepted navigation favors predictable on-demand work while whole-value validity remains the value owner's responsibility.
+**Consequence:** Projection MUST retain reached local constraints without importing conditions of departed parents; it MUST NOT imply mutation validity.
+**Scope:** docs/architecture/schema-core.md
+
 ## Superseded
 
 ### D-modifier-composition
