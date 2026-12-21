@@ -1,0 +1,10 @@
+[package]
+name = "zerx-compile-fail-tag-tuple-variant"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+zerx = { path = "../../../..", default-features = false, features = ["derive"] }

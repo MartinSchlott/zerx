@@ -26,6 +26,9 @@
 - `lua`: `compiled graph` (schema-directed disambiguation and execution)
 - `value-model`: `MAX_PARSE_DEPTH` (shared value nesting bound)
 
+- `rust-types`: `compiled graph` (consistency checking of described values)
+- `rust-types`: `MAX_PARSE_DEPTH` (bounded structural description)
+
 ## External Contracts
 
 - Builders MUST compile explicitly before execution.

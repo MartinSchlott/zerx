@@ -19,6 +19,8 @@
 
 - `schema-core`: `Vocabulary` (admitted domain and owned format meanings)
 
+- `rust-types`: `native document import` (description consistency substrate)
+
 ## External Contracts
 
 - Native and JSON import MUST return builders for explicit compilation.

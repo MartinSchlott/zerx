@@ -2,7 +2,7 @@
 
 Runtime schema validation for Rust data, including bytes and optional Lua input.
 
-This checkout on `zerx-4` contains unreleased compiled-schema work. Package metadata remains 3.3.0 until concept closeout; the released 3.3.0 API differs. No zerx 4 release is published. Native Rust traits/derive are pending the next plan.
+This checkout on `zerx-4` contains unreleased compiled-schema work. Package metadata remains 3.3.0 until concept closeout; the released 3.3.0 API differs. No zerx 4 release is published. Native Rust traits and optional derive are available in this checkout.
 
 ```rust
 use zerx::{Modify, Schema, ZerxValue};
@@ -25,6 +25,27 @@ Compile once and share `CompiledSchema` across threads. Builders remain infallib
 
 Schema views provide conservative subvalue navigation, checks and possible-type guidance. Successful child checks do not authorize mutation: edit with value pointers/Map operations and check the whole root. `Map` remains insertion ordered with indexed lookup and borrowed iteration; bytes remain distinct from integer arrays. Borrowed serde deserialization remains available.
 
+Native conversion consumes owned strings and buffers; `&T` conversion borrows its source and produces owned output. Enable `zerx = { path = "...", features = ["derive"] }` to use the optional macro (keep the dependency name `zerx`).
+
+```rust
+use zerx::{Bytes, FromZerx, IntoZerx, Zerx};
+#[derive(Debug, PartialEq, Zerx)]
+struct Message {
+    text: String,
+    attachment: Option<Bytes>,
+}
+let document = zerx::schema_for::<Message>()?;
+let schema = zerx::from_value_schema(&document)?.compile()?;
+let message = Message { text: "hello".into(), attachment: None };
+let value = message.into_zerx()?;
+schema.check(&value)?;
+let recovered = Message::from_zerx(value)?;
+assert_eq!(recovered.text, "hello");
+# Ok::<(), zerx::ZerxError>(())
+```
+
+Native `Bytes` represents a buffer; `Vec<u8>` represents an integer array. Option fields omit None, while standalone Option is nullable. Schema-valid numbers may still fail exact Rust conversion. `consistency_check` checks description, import, compilation, output, schema validity and input conversion; it does not promise universal Rust equality for skipped data, nested Option or unordered collections.
+
 Read [migration notes](docs/migration-zerx-4.md) for breaking changes and limits. [Definition](docs/definition.md), [decisions](docs/decisions.md) and [architecture](docs/architecture/_overview.md) define current intent.
 
-Run `scripts/verify all` for formatting, lint, Lua on/off tests, isolated arbitrary-precision tests and negative compile API checks. [docs/tests.md](docs/tests.md) defines the verification contract.
+Run `scripts/verify all` for formatting, lint, the Lua/derive feature matrix, isolated arbitrary-precision tests, macro/consumer tests and diagnostic compile failures. [docs/tests.md](docs/tests.md) defines the verification contract.

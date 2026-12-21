@@ -21,13 +21,19 @@ pending_reason=
 usage_text() {
   cat <<'EOF'
 Usage:
-  scripts/verify all                  # fmt, lint, test (both variants), import-ap, api
+  scripts/verify all                  # fmt, lint, root/feature matrix, AP, api, derive gates
   scripts/verify fmt
   scripts/verify lint
-  scripts/verify test [FILTER]        # all-features variant
-  scripts/verify test core [FILTER]   # feature-off variant
-  scripts/verify import-ap            # isolated arbitrary_precision importer tests
+  scripts/verify test [FILTER]        # all-features variant (lua + derive)
+  scripts/verify test core [FILTER]   # neither feature
+  scripts/verify test lua [FILTER]    # lua only
+  scripts/verify test derive [FILTER] # derive only
+  scripts/verify import-ap            # isolated arbitrary_precision tests (lua + derive)
+  scripts/verify import-ap-derive-off # isolated arbitrary_precision tests (lua, no derive)
   scripts/verify api [FILTER]
+  scripts/verify derive-macro         # proc-macro crate unit tests
+  scripts/verify derive-consumer      # positive downstream derive consumer fixture
+  scripts/verify derive-compile-fail  # diagnostic-checked compile-fail fixtures
 EOF
 }
 
@@ -268,6 +274,12 @@ acquire_lock() {
 gate_display() {
   case "$1" in
   test-core) echo "test core" ;;
+  test-lua) echo "test lua" ;;
+  test-derive) echo "test derive" ;;
+  import-ap-derive-off) echo "import-ap derive-off" ;;
+  derive-macro) echo "derive macro" ;;
+  derive-consumer) echo "derive consumer" ;;
+  derive-compile-fail) echo "derive compile-fail" ;;
   *) echo "$1" ;;
   esac
 }
@@ -332,7 +344,11 @@ emit_timeout() {
 gate_target_dir() {
   case "$1" in
   test-core) echo "${CARGO_OUTPUT_DIR}/verify/core" ;;
-  import-ap) echo "${CARGO_OUTPUT_DIR}/verify/import-ap" ;;
+  test-derive) echo "${CARGO_OUTPUT_DIR}/verify/derive" ;;
+  import-ap | import-ap-derive-off) echo "${CARGO_OUTPUT_DIR}/verify/import-ap" ;;
+  derive-macro) echo "${CARGO_OUTPUT_DIR}/verify/derive-macro" ;;
+  derive-consumer) echo "${CARGO_OUTPUT_DIR}/verify/derive-consumer" ;;
+  derive-compile-fail) echo "${CARGO_OUTPUT_DIR}/verify/derive-compile-fail" ;;
   *) echo "${CARGO_OUTPUT_DIR}/verify/lua" ;;
   esac
 }
@@ -354,25 +370,45 @@ run_gate() {
   target_dir=$(gate_target_dir "$gate_id")
   case "$gate_id" in
   fmt)
-    cmd=(bash -c 'cargo fmt --all -- --check && cargo fmt --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all -- --check')
+    cmd=(bash -c 'cargo fmt --all -- --check && cargo fmt --manifest-path zerx-derive/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/derive-consumer/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/derive-compile-fail/Cargo.toml --all -- --check')
     ;;
   lint)
-    cmd=(bash -c 'cargo clippy --all-features --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all-features --all-targets -- -D warnings')
+    cmd=(bash -c 'cargo clippy --all-features --all-targets -- -D warnings && cargo clippy --manifest-path zerx-derive/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all-features --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/derive-consumer/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/derive-compile-fail/Cargo.toml --all-targets -- -D warnings')
     ;;
   test)
     cmd=(cargo test --lib --all-features)
     [ -n "$filter" ] && cmd+=("$filter")
     ;;
   test-core)
-    cmd=(cargo test --lib)
+    cmd=(cargo test --lib --no-default-features)
+    [ -n "$filter" ] && cmd+=("$filter")
+    ;;
+  test-lua)
+    cmd=(cargo test --lib --no-default-features --features lua)
+    [ -n "$filter" ] && cmd+=("$filter")
+    ;;
+  test-derive)
+    cmd=(cargo test --lib --no-default-features --features derive)
     [ -n "$filter" ] && cmd+=("$filter")
     ;;
   import-ap)
     cmd=(cargo test --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --lib --test import_embedded_feature --all-features)
     ;;
+  import-ap-derive-off)
+    cmd=(cargo test --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --lib --test import_embedded_feature --no-default-features --features lua)
+    ;;
   api)
     cmd=(cargo test --doc --all-features)
     [ -n "$filter" ] && cmd+=("$filter")
+    ;;
+  derive-macro)
+    cmd=(cargo test --manifest-path zerx-derive/Cargo.toml --lib)
+    ;;
+  derive-consumer)
+    cmd=(cargo test --manifest-path fixtures/derive-consumer/Cargo.toml)
+    ;;
+  derive-compile-fail)
+    cmd=(cargo run --manifest-path fixtures/derive-compile-fail/Cargo.toml)
     ;;
   esac
 
@@ -508,7 +544,7 @@ filter=""
 case "$1" in
 all)
   [ "$argc" -eq 1 ] || fail_usage "'all' does not accept extra arguments"
-  gates_to_run="fmt lint test test-core import-ap api"
+  gates_to_run="fmt lint test test-core test-lua test-derive import-ap import-ap-derive-off api derive-macro derive-consumer derive-compile-fail"
   ;;
 fmt)
   [ "$argc" -eq 1 ] || fail_usage "'fmt' does not accept extra arguments"
@@ -525,6 +561,14 @@ test)
     [ "$argc" -le 3 ] || fail_usage "'test core' accepts at most one filter argument"
     gates_to_run="test-core"
     filter="$3"
+  elif [ "$2" = "lua" ]; then
+    [ "$argc" -le 3 ] || fail_usage "'test lua' accepts at most one filter argument"
+    gates_to_run="test-lua"
+    filter="$3"
+  elif [ "$2" = "derive" ]; then
+    [ "$argc" -le 3 ] || fail_usage "'test derive' accepts at most one filter argument"
+    gates_to_run="test-derive"
+    filter="$3"
   else
     [ "$argc" -le 2 ] || fail_usage "'test' accepts at most one filter argument"
     gates_to_run="test"
@@ -534,6 +578,22 @@ test)
 import-ap)
   [ "$argc" -eq 1 ] || fail_usage "'import-ap' does not accept extra arguments"
   gates_to_run="import-ap"
+  ;;
+import-ap-derive-off)
+  [ "$argc" -eq 1 ] || fail_usage "'import-ap-derive-off' does not accept extra arguments"
+  gates_to_run="import-ap-derive-off"
+  ;;
+derive-macro)
+  [ "$argc" -eq 1 ] || fail_usage "'derive-macro' does not accept extra arguments"
+  gates_to_run="derive-macro"
+  ;;
+derive-consumer)
+  [ "$argc" -eq 1 ] || fail_usage "'derive-consumer' does not accept extra arguments"
+  gates_to_run="derive-consumer"
+  ;;
+derive-compile-fail)
+  [ "$argc" -eq 1 ] || fail_usage "'derive-compile-fail' does not accept extra arguments"
+  gates_to_run="derive-compile-fail"
   ;;
 api)
   if [ "$argc" -eq 1 ]; then

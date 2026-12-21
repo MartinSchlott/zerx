@@ -10,9 +10,11 @@ This file defines the topology of `docs/architecture/`. Every concern file in th
 - [`json-schema.md`](json-schema.md) — native documents, fallible JSON adaptation, vocabulary and `$defs`/`$ref`.
 - [`errors.md`](errors.md) — the structured, machine-readable `ZerxError` model.
 - [`lua.md`](lua.md) — the optional `lua` feature: zerx-owned Lua input types and schema-directed validation.
+- [`rust-types.md`](rust-types.md) — native Rust descriptions, owned and borrowed conversions, and optional derive.
 
 ## System Seams
 
 - Serde boundary — owned by `value-model` (serializable typed data in; typed deserialization and any serde format out).
 - JSON Schema boundary — owned by `json-schema`.
 - Lua data boundary (`lua` feature) — owned by `lua`.
+- Native Rust type boundary — owned by `rust-types`.

@@ -13,9 +13,10 @@
 - The product covers validation of non-JSON-clean values: binary buffers (with MIME) natively, and Lua values via schema-directed validation under an optional feature.
 - The product MUST support native schema documents with restrictive caller-owned vocabulary and lossless fallible JSON adaptation.
 
+- The product MUST support native Rust schema description and owned conversion, with optional derivation.
+
 ## Non-Goals (product-level)
 
-- Zerx MUST NOT derive schemas from Rust types — that ground is owned by `schemars` and `typify`.
 - Zerx MUST NOT provide compile-time type inference from schemas.
 - Zerx MUST NOT be a derive-macro field validator — that ground is owned by `validator` and `garde`.
 - Zerx MUST NOT localise error messages; messages are English-only.
@@ -32,6 +33,8 @@
 - `Restricted import` — immutable vocabulary MUST restrict admitted types, keywords and owned formats without changing their meaning.
 - `Bounded input` — deep or cyclic input, values and JSON Schema documents are refused with a structured error, never by a stack overflow.
 
+- `Native Rust types` — fallible description and conversion MUST connect Rust data to native values, with explicit numeric and roundtrip limits.
+
 ## Entities
 
 - `Schema` — a runtime-built, cloneable schema builder.
@@ -39,6 +42,8 @@
 - `SchemaView` — a conservative description of a subvalue position.
 - `Vocabulary` — the admitted schema language and value domain.
 - `ZerxValue` — a validated dynamic value spanning serde's full data model.
+- `Rust schema identity` — a stable name and provenance for reusable native type descriptions.
+- `Bytes` — a native Rust buffer distinct from an integer array.
 - `ZerxError` — a structured, machine-readable validation failure.
 - `Validator` — a pluggable constraint attached to a schema (e.g. `min`, `regex`).
 - `Modifier` — a schema attribute that composes across types (e.g. `optional`, `default`, `describe`).
@@ -53,3 +58,5 @@
 - The product is successful when schemas hand off to LLMs/tool-use as JSON Schema and their output, including Lua data from sibling runtimes, validates.
 
 - Typed values MUST roundtrip through dynamic values with equal results when their serialization preserves their information and numeric values are exactly representable.
+
+- Native Rust values MUST satisfy their descriptions when conversion succeeds; exact numeric representability, nested optional states, skipped data and unordered container order MUST have explicit documented limits.

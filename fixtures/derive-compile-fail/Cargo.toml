@@ -1,0 +1,12 @@
+[package]
+name = "zerx-derive-compile-fail-harness"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Std-only harness; no external dependencies.
+[workspace]
+
+[[bin]]
+name = "run"
+path = "src/main.rs"

@@ -108,6 +108,13 @@ native object declared in non-alphabetical field order does not re-export byte-i
 after import. Behaviour is unaffected; matters only if exact text round-trip is wanted.
 Found during PLAN_T7_unique_items.
 
+### Remove unused native integer macro variant annotations
+
+id: {new}
+priority: none
+
+`impl_signed_int!` in `src/native/builtins.rs` accepts an unused `$variant` metavariable and `=> I64` annotations. The implementation is correct; remove the redundant annotations in a future cleanup. Reported as a non-blocking validation quality note.
+
 ## In Progress
 
 id: zrx9backlog0col0inprog01

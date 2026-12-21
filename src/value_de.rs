@@ -104,11 +104,11 @@ impl de::Error for ZerxError {
 // Error helpers
 // ---------------------------------------------------------------------------
 
-fn deserialization_error(message: impl Into<String>) -> ZerxError {
+pub(crate) fn deserialization_error(message: impl Into<String>) -> ZerxError {
     ZerxError::new(ErrorCode::DESERIALIZATION_FAILED, message.into())
 }
 
-fn non_finite_error(value: f64) -> ZerxError {
+pub(crate) fn non_finite_error(value: f64) -> ZerxError {
     deserialization_error(format!("non-finite float `{value}` cannot be deserialized"))
 }
 
@@ -265,7 +265,10 @@ fn f64_to_f32_exact(value: f64) -> Option<f32> {
 }
 
 /// Exact conversion to a signed integer target from any numeric variant.
-fn numeric_to_signed<T: TryFrom<i128>>(value: &ZerxValue, expected: &str) -> Result<T, ZerxError> {
+pub(crate) fn numeric_to_signed<T: TryFrom<i128>>(
+    value: &ZerxValue,
+    expected: &str,
+) -> Result<T, ZerxError> {
     match value {
         ZerxValue::F64(float) => {
             if !float.is_finite() {
@@ -291,7 +294,7 @@ fn numeric_to_signed<T: TryFrom<i128>>(value: &ZerxValue, expected: &str) -> Res
 }
 
 /// Exact conversion to an unsigned integer target from any numeric variant.
-fn numeric_to_unsigned<T: TryFrom<u128>>(
+pub(crate) fn numeric_to_unsigned<T: TryFrom<u128>>(
     value: &ZerxValue,
     expected: &str,
 ) -> Result<T, ZerxError> {
@@ -320,7 +323,7 @@ fn numeric_to_unsigned<T: TryFrom<u128>>(
     }
 }
 
-fn value_to_f64(value: &ZerxValue) -> Result<f64, ZerxError> {
+pub(crate) fn value_to_f64(value: &ZerxValue) -> Result<f64, ZerxError> {
     match value {
         ZerxValue::F64(float) => {
             if float.is_finite() {
@@ -345,7 +348,7 @@ fn value_to_f64(value: &ZerxValue) -> Result<f64, ZerxError> {
     }
 }
 
-fn value_to_f32(value: &ZerxValue) -> Result<f32, ZerxError> {
+pub(crate) fn value_to_f32(value: &ZerxValue) -> Result<f32, ZerxError> {
     match value {
         ZerxValue::F64(float) => {
             if !float.is_finite() {

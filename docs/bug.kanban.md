@@ -47,6 +47,13 @@ severity: accepted
 
 `ZerxValue`'s and `LuaValue`'s `Clone`, `Drop`, `Debug` and serialization recurse once per nesting level; `LuaValue`'s derived `PartialEq` also remains recursive. `ZerxValue` semantic equality and representation identity are iterative, and its hashing is depth-bounded. The remaining recursive operations on a value a few thousand levels deep overflow a 2 MB debug stack (clone/eq/Debug ~5 000, drop ~20 000, as `serde_json::Value`). Since 3.2.1 zerx never builds or keeps such a value: serde input, Lua input, `replace` results and builder values (`default`/`meta`/`example`/`literal`) are bounded at `MAX_PARSE_DEPTH` (PLAN_VM1_value_depth_bound). Still outside that guarantee: a caller's own clone/drop/`Debug`/`Serialize` of a deep value it built itself, or `LuaValue` equality, and deep values captured in the caller's `refine` closures or custom `Validator`s. An iterative `impl Drop` on the public enum would break by-value variant destructuring (E0509) and needs a major version. Decided by the supervisor (DevLead, 2026-11-21): no `impl Drop` and no major version for this; revisit only if a consumer needs it.
 
+### Derive consumer gate summary reports the empty library target
+
+id: {new}
+severity: minor
+
+`scripts/verify` extracts the first libtest result for its summary. The derive-consumer fixture has an empty library target before its integration target, so the summary prints zero tests although the log records four integration tests passing. Gate exit status is correct; this is a display defect. Observed during native Rust type validation.
+
 ## In Progress
 
 id: zrx9bug0col0inprogress01

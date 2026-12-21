@@ -25,6 +25,8 @@
 - `types`: `ZerxValue` (validated and constant values)
 - `json-schema`: `ZerxValue` (literal, default and annotation values)
 
+- `rust-types`: `ZerxValue` (native conversion representation and explicit serde adapter bridge)
+
 ## External Contracts
 
 - Borrowed dynamic values MUST expose serde deserialization with structured errors and borrowed string/byte access.
@@ -111,6 +113,11 @@ None.
 - Missing struct fields MUST identify their containing object; invalid keys MUST include the key segment.
 - Deserialization MUST bound container depth by `MAX_PARSE_DEPTH` and nested calls by three times that limit, including transparent wrappers and newtype keys; exceeding either MUST return `PARSE_DEPTH_EXCEEDED` before recursion.
 - Struct and tuple enum payload containers MUST share their variant's charged level, matching serializer accounting.
+
+### Native conversion boundary
+
+- Native owned conversion MUST coexist with the borrowed serde bridge without changing its number protocol or depth bounds.
+- Native Bytes MUST use the bytes variant directly; the serde bridge MUST continue to require serialize_bytes for byte fidelity.
 
 ## Related Decisions
 

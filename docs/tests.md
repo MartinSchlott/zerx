@@ -10,13 +10,19 @@ pre-commit / final-validation gate — run it before considering any change done
 ## Usage
 
 ```
-scripts/verify all                  # fmt, lint, test (both variants), import-ap, api
+scripts/verify all                  # every gate below
 scripts/verify fmt
 scripts/verify lint
-scripts/verify test [FILTER]        # all-features variant
-scripts/verify test core [FILTER]   # feature-off variant
-scripts/verify import-ap            # isolated arbitrary_precision importer and payload tests
+scripts/verify test [FILTER]        # lua + derive
+scripts/verify test core [FILTER]   # neither feature
+scripts/verify test lua [FILTER]    # lua only
+scripts/verify test derive [FILTER] # derive only
+scripts/verify import-ap            # isolated AP, lua + derive
+scripts/verify import-ap-derive-off # isolated AP, lua only
 scripts/verify api [FILTER]
+scripts/verify derive-macro
+scripts/verify derive-consumer
+scripts/verify derive-compile-fail
 scripts/verify --help
 ```
 
@@ -79,23 +85,29 @@ before removal.
 
 ## Gates
 
-| Gate | Command | Covers | Excludes | Cold / warm | When |
-|---|---|---|---|---|---|
-| `fmt` | `scripts/verify fmt` | rustfmt checks for the root and isolated importer fixture; any diff fails | everything but layout | <1 s | before commit, `all`; invalidated by any `.rs` change |
-| `lint` | `scripts/verify lint` | clippy over root and importer fixture lib + tests, all features, warnings are errors | run-time behaviour | ~3 s / <1 s | inner loop, `all` |
-| `test` | `scripts/verify test` | all in-module tests with `lua` enabled | doctests, feature-off compile | ~7 s / <1 s | inner loop, `all` |
-| `test core` | `scripts/verify test core` | all in-module tests with `lua` disabled — proves the feature-off configuration compiles and passes | the `lua`-gated tests | cold cost close to `test`'s / <1 s warm | `all`, and any plan touching `#[cfg(feature = "lua")]` |
-| `import-ap` | `scripts/verify import-ap` | full in-module suite with `serde_json/arbitrary_precision` enabled in an isolated fixture, including generic payloads and Lua, plus feature integration tests | root doctests | cold cost close to `test`'s / <1 s warm | `all`, importer changes |
-| `api` | `scripts/verify api` | the `compile_fail` doctests — boolean and special-type builders reject foreign inherent validator methods | run-time behaviour | ~1 s / <1 s | `all`, and any plan changing the public API surface |
-| *(all)* | `scripts/verify all` | the six rows above, once each | — | ~15 s / ~2 s | pre-commit, final validation |
+| Gate | Command | Covers | Excludes | When |
+|---|---|---|---|---|
+| `fmt` | `scripts/verify fmt` | rustfmt for root, macro, AP, consumer and negative-fixture harness | runtime behavior; isolated negative-case sources | `all`; invalidated by Rust edits |
+| `lint` | `scripts/verify lint` | clippy root/AP all features and all targets, macro/consumer/harness, warnings denied | intentionally invalid negative-case crates | `all` |
+| `test` | `scripts/verify test` | root library, Lua and derive enabled | doctests and downstream fixtures | `all` |
+| `test core` | `scripts/verify test core` | root library, both optional features disabled | optional implementations | `all` |
+| `test lua` | `scripts/verify test lua` | root library, Lua enabled and derive disabled | derive implementations | `all` |
+| `test derive` | `scripts/verify test derive` | root library, derive enabled and Lua disabled | Lua implementations | `all` |
+| `import-ap` | `scripts/verify import-ap` | isolated AP library and feature integration with Lua and derive | root doctests | `all` |
+| `import-ap derive-off` | `scripts/verify import-ap-derive-off` | isolated AP library and feature integration with Lua, derive disabled | derive implementations | `all` |
+| `api` | `scripts/verify api` | negative builder compile-fail doctests, all features | runtime behavior and diagnostic classification | `all` |
+| `derive macro` | `scripts/verify derive-macro` | proc-macro unit tests | consumer compilation | `all` |
+| `derive consumer` | `scripts/verify derive-consumer` | downstream feature wiring and expanded derivations | negative diagnostics | `all` |
+| `derive compile-fail` | `scripts/verify derive-compile-fail` | isolated negative Cargo fixtures with required diagnostic substrings and metadata preflight | runtime behavior | `all` |
+| *(all)* | `scripts/verify all` | every row above once, same build configuration per gate | — | pre-commit, final validation |
+
+Gate caches are retained across runs. Costs depend on feature/configuration caches; no clean build is required without a concrete reason. The consumer fixture has an empty library target before integration tests: inspect its integration result in the log rather than interpreting the summary's first result as the whole suite.
 
 `fmt` builds nothing, but like every gate it resolves the target directory, takes the lock and
 writes its log; on failure it lists the files rustfmt would change. Apply formatting with `cargo fmt --all` as its own change, not mixed into a functional
 diff.
 
-`lint` runs in the all-features configuration only; the feature-off configuration is covered
-structurally by `test core` (it proves feature-off compiles and passes), not by a second lint
-pass.
+Root/AP lint runs all features; the root runtime matrix proves all Lua × derive combinations compile and pass. Intentionally invalid compile-fail cases are checked by the diagnostic harness rather than clippy.
 
 ## Test inventory by area
 
@@ -109,7 +121,7 @@ serialization and validation, plus its feature integration tests. These confirm 
 activation, numeric payload conversion, overflow/invalid float refusal, retained `-0`, upstream
 bare-`-0` sign loss and the preserved unchecked importer integer-grammar limitation. The shared `import_embedded_number_feature_graph_contract` test asserts that the default
 dependency graph MUST NOT enable `arbitrary_precision`, and that the isolated fixture MUST
-enable it. It runs in the existing `test`, `test core` and `import-ap` gates. `import-ap` uses a separate
+enable it. It runs in every root runtime configuration and both AP configurations. Both AP gates use a separate
 `<target>/verify/import-ap` build cache.
 
 Shared tests compare integer variants and bit-identical correctly rounded floats in both graphs.
@@ -129,9 +141,14 @@ the imported counterpart of the existing Lua missing-default case.
 | `ecma_regex` | unit | `types` | ECMA-262 dialect conformance, intersection semantics, refusal classification, nesting bound |
 | `document`, JSON adapter, shared acceptance | unit / conformance | `json-schema` | exact native fixpoint, fallible JSON export, numeric/annotation fidelity, vocabulary/domain restrictions, format ownership/precedence, per-case refusal grammar/paths, progressing/non-progress cycles across import entries, classified mirrored consumer vectors |
 | numeric feature fixture | integration / feature contract | `json-schema`, `value-model` | actual `arbitrary_precision` activation, numeric payloads, malformed/overflow refusal, upstream negative-zero and unchecked integer limitations |
+| `native` | unit / ownership / conformance | `rust-types` | built-in kinds and bounds, exact numeric reuse and mirrored consumer cases, owned payload identity, borrowed output, contextual field hooks, recursive registration and name collisions, deterministic documents, set duplicate refusal and consistency stages/gaps |
+| native derive expansion | unit / generated conformance | `rust-types` | shapes, enums, generic/const bounds and recursive identities, adapter schema agreement, field paths, skipped data and nested ownership |
+| derive macro and fixtures | unit / consumer compilation / diagnostic conformance | `rust-types` | attribute parsing, downstream feature wiring, positive expansion, expected failure diagnostics and unavailable trait directions |
 | `error` | unit | `errors` | code taxonomy, path aggregation, JSON shape, `std::error::Error` propagation |
 | `lua` (feature-gated) | unit | `lua` | schema-directed validation, error precedence, feature contract |
 | doctests | compile-time | public API surface | boolean and buffer/URI/URL/JSON/JSON-schema builders reject foreign type-specific methods |
+
+The macro, positive consumer and diagnostic harness use isolated manifests and lockfiles. The std-only negative harness preflights offline metadata, rejects unexpected compilation success and rejects resolution/toolchain failures as evidence of a source diagnostic. Its cases are separate Cargo packages; no new external testing library is used.
 
 ## Rule for new tests
 
