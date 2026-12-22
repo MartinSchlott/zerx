@@ -148,10 +148,17 @@ impl Schema {
         candidate: Option<ZerxValue>,
         err: ZerxError,
     ) -> Result<ZerxValue, ZerxError> {
-        match candidate {
-            Some(v) if self.parse_present(&v, &mut ParseContext::new()).is_err() => Ok(v),
-            _ => Err(err),
+        if crate::schema::is_fatal_branch_error(&err) {
+            return Err(err);
         }
+        if let Some(v) = candidate {
+            match self.parse_present(&v, &mut ParseContext::new()) {
+                Err(e) if crate::schema::is_fatal_branch_error(&e) => return Err(e),
+                Err(_) => return Ok(v),
+                Ok(_) => {}
+            }
+        }
+        Err(err)
     }
 
     // Closed dispatch over the resolved SchemaKind. No catch-all arm so a future
@@ -387,7 +394,7 @@ impl Schema {
             },
 
             // Union: try each variant; first where both transform and parse_present succeed.
-            // Transform errors are caught per-variant here — the one place they are swallowed.
+            // Only ordinary mismatches participate in branch selection.
             SchemaKind::Union(variants) => {
                 let mut inner_errors = Vec::with_capacity(variants.len());
                 for variant in variants {
@@ -395,14 +402,22 @@ impl Schema {
                         Ok(transformed) => {
                             match variant.parse_present(&transformed, &mut ParseContext::new()) {
                                 Ok(_) => return Ok(transformed),
+                                Err(e) if crate::schema::is_fatal_branch_error(&e) => {
+                                    return Err(e)
+                                }
                                 Err(e) => inner_errors.push(e),
                             }
                         }
+                        Err(e) if crate::schema::is_fatal_branch_error(&e) => return Err(e),
                         Err(e) => inner_errors.push(e),
                     }
                 }
                 let err = ZerxError::union(Vec::new(), inner_errors);
-                let candidate = free_convert(lua, ctx).ok();
+                let candidate = match free_convert(lua, ctx) {
+                    Ok(v) => Some(v),
+                    Err(e) if crate::schema::is_fatal_branch_error(&e) => return Err(e),
+                    Err(_) => None,
+                };
                 self.defer_semantic_error(candidate, err)
             }
 
@@ -415,9 +430,13 @@ impl Schema {
                         Ok(transformed) => {
                             match variant.parse_present(&transformed, &mut ParseContext::new()) {
                                 Ok(_) => successes.push(transformed),
+                                Err(e) if crate::schema::is_fatal_branch_error(&e) => {
+                                    return Err(e)
+                                }
                                 Err(e) => inner_errors.push(e),
                             }
                         }
+                        Err(e) if crate::schema::is_fatal_branch_error(&e) => return Err(e),
                         Err(e) => inner_errors.push(e),
                     }
                 }
@@ -425,7 +444,11 @@ impl Schema {
                     1 => Ok(successes.pop().expect("one success collected")),
                     0 => {
                         let err = ZerxError::union(Vec::new(), inner_errors);
-                        let candidate = free_convert(lua, ctx).ok();
+                        let candidate = match free_convert(lua, ctx) {
+                            Ok(v) => Some(v),
+                            Err(e) if crate::schema::is_fatal_branch_error(&e) => return Err(e),
+                            Err(_) => None,
+                        };
                         self.defer_semantic_error(candidate, err)
                     }
                     n => {
@@ -723,6 +746,57 @@ fn prepend(mut e: ZerxError, segment: impl Into<String>) -> ZerxError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn branch_resource_errors_survive_deferred_probes_and_conversion() {
+        let mismatch = || ZerxError::union(Vec::new(), Vec::new());
+        let mut deep: Schema = crate::any().into();
+        for _ in 0..MAX_PARSE_DEPTH {
+            let inner = deep;
+            deep = crate::schema::lazy(move || inner.clone()).into();
+        }
+        let candidate = ZerxValue::Bool(true);
+        assert_eq!(
+            deep.defer_semantic_error(Some(candidate), mismatch())
+                .unwrap_err()
+                .code,
+            ErrorCode::PARSE_DEPTH_EXCEEDED
+        );
+        let plain: Schema = crate::any().into();
+        assert_eq!(
+            plain
+                .defer_semantic_error(
+                    Some(ZerxValue::Bool(true)),
+                    ZerxError::new(ErrorCode::PARSE_DEPTH_EXCEEDED, "limit")
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::PARSE_DEPTH_EXCEEDED
+        );
+        for schema in [
+            crate::types::union(vec![deep.clone(), plain.clone()]).into(),
+            Schema::new(SchemaKind::OneOf(vec![deep, plain])),
+        ] {
+            assert_eq!(
+                schema
+                    .validate_lua(&LuaValue::Boolean(true))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::PARSE_DEPTH_EXCEEDED
+            );
+        }
+        // Tuple arity fails before walking its values; the fallback free
+        // conversion must still propagate its independent table-depth limit.
+        let schema: Schema =
+            crate::types::union(vec![crate::types::tuple(Vec::<Schema>::new()).into()]).into();
+        assert_eq!(
+            schema
+                .validate_lua(&lua_seqs(MAX_PARSE_DEPTH + 1))
+                .unwrap_err()
+                .code,
+            ErrorCode::PARSE_DEPTH_EXCEEDED
+        );
+    }
+
     use super::*;
     use crate::{
         any, array, boolean, buffer, discriminated_union, json, lazy, literal, null, number,

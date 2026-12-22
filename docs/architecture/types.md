@@ -140,13 +140,15 @@ None.
 
 - `check_union` MUST always return `Ok(())`; variant matching is deferred to `parse_union`.
 - `parse_union` MUST attempt each variant via `parse_present` in declaration order and return the first `Ok`.
-- If all variants fail, `parse_union` MUST return the union-failure aggregate of `errors` with per-variant errors as `inner_errors`.
+- `parse_union` MUST immediately propagate `PARSE_DEPTH_EXCEEDED` and `LAZY_REENTRANCE` from an attempted variant, before attempting later variants or aggregating ordinary mismatches.
+- If all variants fail with ordinary mismatches, `parse_union` MUST return the union-failure aggregate of `errors` with per-variant errors as `inner_errors`.
 
 #### `OneOf` (crate-internal)
 
 - The `OneOf` kind MUST be constructible only inside the crate; it carries the exactly-one semantics of an imported JSON Schema `oneOf` and has no public builder.
-- `parse_one_of` MUST attempt every variant and accept the value only when exactly one variant accepts it, returning that variant's output.
-- When no variant accepts the value, `parse_one_of` MUST return the union-failure aggregate of `errors`.
+- Unless a fatal branch error occurs, `parse_one_of` MUST attempt every variant and accept the value only when exactly one variant accepts it, returning that variant's output.
+- `parse_one_of` MUST immediately propagate `PARSE_DEPTH_EXCEEDED` and `LAZY_REENTRANCE` from an attempted variant, regardless of earlier successes.
+- When no variant accepts the value and all failures are ordinary mismatches, `parse_one_of` MUST return the union-failure aggregate of `errors`.
 - When two or more variants accept the value, `parse_one_of` MUST return `Err(ONE_OF_AMBIGUOUS)` without embedding the value.
 
 #### `discriminated_union`

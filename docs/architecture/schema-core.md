@@ -67,6 +67,7 @@ None.
 - An explicit `Null` value MUST NOT trigger `default`; `default` applies only when the value is absent.
 - For a missing field whose schema is a `lazy`, only the outer lazy's `default` and `optional` apply; the resolved inner schema's are not consulted, so such a field is required. This is an accepted deviation (`docs/bug.kanban.md`), not a binding rule.
 - The parse flow MUST track a depth counter incremented by every present-value parse, including `lazy` wrapper frames; `MAX_PARSE_DEPTH = 100`, and a parse that would exceed it MUST return `Err(PARSE_DEPTH_EXCEEDED)`.
+- `PARSE_DEPTH_EXCEEDED` and `LAZY_REENTRANCE` MUST be fatal to branch evaluation: neither establishes an input mismatch, so variant selection MUST propagate them immediately.
 - A parse refused by the depth guard MUST leave the depth counter unchanged, so the context remains reusable across a failed call.
 - The depth guard counts recursion frames, not concrete-node levels; a `lazy` frame MUST consume one depth level in the same way as any other kind frame.
 - A `lazy` schema MUST memoise its resolved inner `Schema`; the thunk MUST be called at most once, and the cached result MUST be shared across all clones of the same `lazy` schema instance.

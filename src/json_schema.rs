@@ -7380,3 +7380,85 @@ mod tests {
         assert!(schema.validate(&serde_json::json!(1)).is_err());
     }
 }
+
+#[cfg(test)]
+mod branch_resource_tests {
+    use super::*;
+
+    fn document(kind: &str, fallback: bool) -> serde_json::Value {
+        let mut doc = serde_json::json!({
+            "$defs": {"node": {"type": "object", "properties": {
+                "c": {"anyOf": [{"$ref": "#/$defs/node"}]}
+            }}}
+        });
+        if kind == "ref" {
+            doc["$ref"] = serde_json::json!("#/$defs/node");
+        } else {
+            let mut branches = vec![serde_json::json!({"$ref": "#/$defs/node"})];
+            if fallback {
+                branches.push(serde_json::json!({"type": "object", "additionalProperties": true}));
+            }
+            doc[kind] = serde_json::Value::Array(branches);
+        }
+        doc
+    }
+
+    #[test]
+    fn branch_resource_errors_are_fatal_at_recursive_boundary() {
+        for (kind, fallback) in [
+            ("ref", false),
+            ("oneOf", true),
+            ("anyOf", true),
+            ("oneOf", false),
+        ] {
+            let schema = from_json_schema(&document(kind, fallback)).unwrap();
+            for depth in [33, 34, 35] {
+                let mut value = serde_json::json!({});
+                for _ in 1..depth {
+                    value = serde_json::json!({"c": value});
+                }
+                let expected = if depth >= 34 {
+                    Some(ErrorCode::PARSE_DEPTH_EXCEEDED)
+                } else if kind == "oneOf" && fallback {
+                    Some(ErrorCode::ONE_OF_AMBIGUOUS)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    schema.validate(&value).err().map(|e| e.code),
+                    expected,
+                    "{kind} depth {depth}"
+                );
+                #[cfg(feature = "lua")]
+                {
+                    use crate::lua::{LuaTable, LuaValue};
+                    let mut lua = LuaValue::Table(LuaTable::default());
+                    for _ in 1..depth {
+                        lua = LuaValue::Table(LuaTable {
+                            array: vec![],
+                            hash: vec![(LuaValue::Bytes(b"c".to_vec()), lua)],
+                        });
+                    }
+                    assert_eq!(
+                        schema.validate_lua(&lua).err().map(|e| e.code),
+                        expected,
+                        "Lua {kind} depth {depth}"
+                    );
+                }
+            }
+        }
+        let schema = from_json_schema(&serde_json::json!({"anyOf": [{"type": "string"}]})).unwrap();
+        assert_eq!(
+            schema.validate(&42).unwrap_err().code,
+            ErrorCode::UNION_MISMATCH
+        );
+        #[cfg(feature = "lua")]
+        assert_eq!(
+            schema
+                .validate_lua(&crate::lua::LuaValue::Integer(42))
+                .unwrap_err()
+                .code,
+            ErrorCode::UNION_MISMATCH
+        );
+    }
+}

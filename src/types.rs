@@ -1299,6 +1299,7 @@ pub(crate) fn parse_union(
     for variant in variants {
         match variant.parse_present(value, ctx) {
             Ok(v) => return Ok(v),
+            Err(e) if crate::schema::is_fatal_branch_error(&e) => return Err(e),
             Err(e) => inner_errors.push(e),
         }
     }
@@ -1323,6 +1324,7 @@ pub(crate) fn parse_one_of(
     for variant in variants {
         match variant.parse_present(value, ctx) {
             Ok(v) => successes.push(v),
+            Err(e) if crate::schema::is_fatal_branch_error(&e) => return Err(e),
             Err(e) => inner_errors.push(e),
         }
     }

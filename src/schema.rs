@@ -19,6 +19,12 @@ impl ErrorCode {
     pub const LAZY_REENTRANCE: ErrorCode = ErrorCode::new("lazy_reentrance");
 }
 
+// These failures prevent a branch from being evaluated; they do not prove
+// that the input fails that branch's schema.
+pub(crate) fn is_fatal_branch_error(err: &ZerxError) -> bool {
+    err.code == ErrorCode::PARSE_DEPTH_EXCEEDED || err.code == ErrorCode::LAZY_REENTRANCE
+}
+
 // ---------------------------------------------------------------------------
 // Parse depth constant
 // ---------------------------------------------------------------------------
@@ -857,6 +863,31 @@ mod tests {
             assert_eq!(err.code, ErrorCode::LAZY_REENTRANCE);
         } else {
             panic!("expected Lazy kind");
+        }
+    }
+
+    #[test]
+    fn lazy_reentrance_is_fatal_in_branch_selection() {
+        let blocked = lazy(|| any().into());
+        if let SchemaKind::Lazy(ref lzy) = blocked.0.kind {
+            *lzy.state.borrow_mut() = LazyState::Resolving;
+        }
+        for schema in [
+            crate::types::union(vec![blocked.0.clone(), any().into()]).into(),
+            Schema::new(SchemaKind::OneOf(vec![blocked.0, any().into()])),
+        ] {
+            assert_eq!(
+                schema.validate(&true).unwrap_err().code,
+                ErrorCode::LAZY_REENTRANCE
+            );
+            #[cfg(feature = "lua")]
+            assert_eq!(
+                schema
+                    .validate_lua(&crate::lua::LuaValue::Boolean(true))
+                    .unwrap_err()
+                    .code,
+                ErrorCode::LAZY_REENTRANCE
+            );
         }
     }
 
