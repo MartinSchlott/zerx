@@ -280,7 +280,7 @@ fn check_type_mask(
             &p,
             format!(
                 "schema position uses a type excluded by the vocabulary ({})",
-                Vocabulary::describe_type_bit(forbidden & forbidden.wrapping_neg())
+                Vocabulary::describe_type_bit(forbidden.isolate_lowest_one())
             ),
         ));
     }
