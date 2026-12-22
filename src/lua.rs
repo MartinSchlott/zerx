@@ -41,25 +41,16 @@ pub struct LuaTable {
 
 // Input/container nesting and same-value schema traversal are separate
 // bounds. `tables` counts Lua tables open on the current path, matching
-// from_serialize's container limit. Same-value steps and total work are
-// guarded inside `transform_value`, where heap continuation frames keep long
-// ref/union chains off the Rust stack.
+// from_serialize's container limit. Same-value steps are guarded inside
+// `transform_value`, where heap continuation frames keep long ref/union
+// chains off the Rust stack.
 struct TransformCtx {
     tables: usize,
-    work: usize,
 }
 
 impl TransformCtx {
     fn new() -> Self {
-        TransformCtx { tables: 0, work: 0 }
-    }
-
-    fn charge_work(&mut self) -> Result<(), ZerxError> {
-        if self.work >= crate::compiled::MAX_EXECUTION_WORK {
-            return Err(crate::compiled::work_limit_error());
-        }
-        self.work += 1;
-        Ok(())
+        TransformCtx { tables: 0 }
     }
 
     fn enter_table(&mut self) -> Result<(), ZerxError> {
@@ -348,10 +339,6 @@ fn transform_value<'a, 'l>(
         if let Some((id, current_lua, steps)) = next.take() {
             if steps > crate::compiled::MAX_SAME_VALUE_STEPS {
                 result = Some(Err(crate::compiled::same_value_limit_error()));
-                continue;
-            }
-            if let Err(err) = ctx.charge_work() {
-                result = Some(Err(err));
                 continue;
             }
             let node = &arena.nodes[id];
@@ -2421,5 +2408,58 @@ mod tests {
             .expect("spawn 2 MiB Lua deep-test thread")
             .join()
             .expect("2 MiB Lua deep-test thread panicked");
+    }
+
+    // A plain integer schema evaluates one schema node per table element;
+    // anyOf[string,integer] evaluates the union and both variants. Both large
+    // tables sit past the removed 1,000,000-evaluation cap.
+    const LUA_PLAIN_VALUES: usize = 1_100_000;
+    const LUA_ANYOF_VALUES: usize = 400_000;
+    const LUA_SHORT_CHAIN: usize = 32;
+    const LUA_CHAIN_SIBLINGS: usize = 2048;
+
+    fn lua_short_chain_defs(length: usize) -> Vec<(String, Schema)> {
+        let mut defs = Vec::with_capacity(length);
+        for i in 0..length {
+            let node: Schema = if i + 1 == length {
+                number().int().into()
+            } else {
+                crate::reference(format!("c{}", i + 1))
+            };
+            defs.push((format!("c{}", i), node));
+        }
+        defs
+    }
+
+    #[test]
+    fn large_lua_tables_and_short_sibling_chains_validate() {
+        let plain: Schema = array(number().int()).into();
+        let plain = plain.compile().unwrap();
+        let lua = table(vec![LuaValue::Integer(7); LUA_PLAIN_VALUES], vec![]);
+        let result = plain.validate_lua(&lua).unwrap();
+        let items = result.as_array().unwrap();
+        assert_eq!(items.len(), LUA_PLAIN_VALUES);
+        assert_eq!(items[LUA_PLAIN_VALUES - 1], ZerxValue::I64(7));
+        drop(result);
+        drop(lua);
+
+        let choice: Schema = array(union([string().into(), number().int().into()])).into();
+        let choice = choice.compile().unwrap();
+        let lua = table(vec![LuaValue::Integer(7); LUA_ANYOF_VALUES], vec![]);
+        let result = choice.validate_lua(&lua).unwrap();
+        assert_eq!(result.as_array().unwrap().len(), LUA_ANYOF_VALUES);
+        drop(result);
+        drop(lua);
+
+        // Each array element carries a short ref chain inside a union candidate
+        // pair; steps must restart for every sibling value.
+        let chain = crate::reference("c0").with_definitions(lua_short_chain_defs(LUA_SHORT_CHAIN));
+        let schema: Schema = array(union([string().into(), chain])).into();
+        let compiled = schema.compile().unwrap();
+        let lua = table(vec![LuaValue::Integer(7); LUA_CHAIN_SIBLINGS], vec![]);
+        let result = compiled.validate_lua(&lua).unwrap();
+        let items = result.as_array().unwrap();
+        assert_eq!(items.len(), LUA_CHAIN_SIBLINGS);
+        assert_eq!(items[LUA_CHAIN_SIBLINGS - 1], ZerxValue::I64(7));
     }
 }

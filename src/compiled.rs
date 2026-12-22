@@ -161,19 +161,11 @@ fn depth_error() -> ZerxError {
 // internal guard so a long ref/union chain cannot consume the debug stack or
 // run without bound while staying on one value.
 pub(crate) const MAX_SAME_VALUE_STEPS: usize = 1024;
-pub(crate) const MAX_EXECUTION_WORK: usize = 1_000_000;
 
 pub(crate) fn same_value_limit_error() -> ZerxError {
     ZerxError::new(
         ErrorCode::PARSE_DEPTH_EXCEEDED,
         format!("schema traversal exceeded maximum of {MAX_SAME_VALUE_STEPS} same-value steps"),
-    )
-}
-
-pub(crate) fn work_limit_error() -> ZerxError {
-    ZerxError::new(
-        ErrorCode::PARSE_DEPTH_EXCEEDED,
-        format!("schema execution exceeded maximum work of {MAX_EXECUTION_WORK}"),
     )
 }
 
@@ -186,24 +178,6 @@ pub(crate) fn is_resource_exhaustion(err: &ZerxError) -> bool {
 
 fn is_container_value(value: &ZerxValue) -> bool {
     matches!(value, ZerxValue::Array(_) | ZerxValue::Object(_))
-}
-
-struct ExecutionWork {
-    units: usize,
-}
-
-impl ExecutionWork {
-    fn new() -> Self {
-        Self { units: 0 }
-    }
-
-    fn charge(&mut self) -> Result<(), ZerxError> {
-        if self.units >= MAX_EXECUTION_WORK {
-            return Err(work_limit_error());
-        }
-        self.units += 1;
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1969,8 +1943,7 @@ impl Arena {
         value: &ZerxValue,
         depth: usize,
     ) -> Result<(), ZerxError> {
-        let mut work = ExecutionWork::new();
-        self.check_value(node_id, value, depth, &mut work, 0)
+        self.check_value(node_id, value, depth, 0)
     }
 
     /// Run vocabulary, nullable, domain, type, structural, validator and
@@ -2005,7 +1978,6 @@ impl Arena {
         start: NodeId,
         value: &ZerxValue,
         input_depth: usize,
-        work: &mut ExecutionWork,
         start_steps: usize,
     ) -> Result<(), ZerxError> {
         enum CheckFrame<'s> {
@@ -2042,10 +2014,6 @@ impl Arena {
                     result = Some(Err(depth_error()));
                     continue;
                 }
-                if let Err(err) = work.charge() {
-                    result = Some(Err(err));
-                    continue;
-                }
                 let node = &self.nodes[node_id];
                 match self.pre_kind_gates(node, value, false) {
                     Ok(true) => {
@@ -2075,25 +2043,25 @@ impl Arena {
                     }
                     NodeKind::Object(obj) => {
                         result = Some(
-                            self.check_object_children(obj, value, input_depth, work)
+                            self.check_object_children(obj, value, input_depth)
                                 .and_then(|_| run_refinements(node, value)),
                         );
                     }
                     NodeKind::Record(inner) => {
                         result = Some(
-                            self.check_record_children(*inner, value, input_depth, work)
+                            self.check_record_children(*inner, value, input_depth)
                                 .and_then(|_| run_refinements(node, value)),
                         );
                     }
                     NodeKind::Array(array) => {
                         result = Some(
-                            self.check_array_children(array, value, input_depth, work)
+                            self.check_array_children(array, value, input_depth)
                                 .and_then(|_| run_refinements(node, value)),
                         );
                     }
                     NodeKind::Tuple(items) => {
                         result = Some(
-                            self.check_tuple_children(items, value, input_depth, work)
+                            self.check_tuple_children(items, value, input_depth)
                                 .and_then(|_| run_refinements(node, value)),
                         );
                     }
@@ -2268,14 +2236,13 @@ impl Arena {
         obj: &CompiledObject,
         value: &ZerxValue,
         input_depth: usize,
-        work: &mut ExecutionWork,
     ) -> Result<(), ZerxError> {
         let map = value.as_object().expect("checked object");
         let child_depth = input_depth + 1;
         for (key, item) in map.iter() {
             if let Some(&idx) = obj.shape_index.get(key) {
                 let field_id = obj.shape[idx].1;
-                self.check_value(field_id, item, child_depth, work, 0)
+                self.check_value(field_id, item, child_depth, 0)
                     .map_err(|e| prepend(e, key.to_owned()))?;
             } else {
                 match &obj.extras {
@@ -2285,7 +2252,7 @@ impl Arena {
                             .map_err(|e| prepend(e, key.to_owned()))?;
                     }
                     CompiledExtras::Schema(extra) => {
-                        self.check_value(*extra, item, child_depth, work, 0)
+                        self.check_value(*extra, item, child_depth, 0)
                             .map_err(|e| prepend(e, key.to_owned()))?;
                     }
                 }
@@ -2305,12 +2272,11 @@ impl Arena {
         inner: NodeId,
         value: &ZerxValue,
         input_depth: usize,
-        work: &mut ExecutionWork,
     ) -> Result<(), ZerxError> {
         let map = value.as_object().expect("checked object");
         let child_depth = input_depth + 1;
         for (key, item) in map.iter() {
-            self.check_value(inner, item, child_depth, work, 0)
+            self.check_value(inner, item, child_depth, 0)
                 .map_err(|e| prepend(e, key.to_owned()))?;
         }
         Ok(())
@@ -2321,13 +2287,12 @@ impl Arena {
         array: &CompiledArray,
         value: &ZerxValue,
         input_depth: usize,
-        work: &mut ExecutionWork,
     ) -> Result<(), ZerxError> {
         let items = value.as_array().expect("checked array");
         let child_depth = input_depth + 1;
         for (idx, item) in items.iter().enumerate() {
             if idx < array.prefix.len() {
-                self.check_value(array.prefix[idx], item, child_depth, work, 0)
+                self.check_value(array.prefix[idx], item, child_depth, 0)
                     .map_err(|e| prepend(e, idx.to_string()))?;
             } else {
                 match &array.rest {
@@ -2337,7 +2302,7 @@ impl Arena {
                             .map_err(|e| prepend(e, idx.to_string()))?;
                     }
                     CompiledRest::Schema(rest) => {
-                        self.check_value(*rest, item, child_depth, work, 0)
+                        self.check_value(*rest, item, child_depth, 0)
                             .map_err(|e| prepend(e, idx.to_string()))?;
                     }
                 }
@@ -2351,12 +2316,11 @@ impl Arena {
         items: &[NodeId],
         value: &ZerxValue,
         input_depth: usize,
-        work: &mut ExecutionWork,
     ) -> Result<(), ZerxError> {
         let array = value.as_array().expect("checked array");
         let child_depth = input_depth + 1;
         for (idx, (item, schema)) in array.iter().zip(items.iter()).enumerate() {
-            self.check_value(*schema, item, child_depth, work, 0)
+            self.check_value(*schema, item, child_depth, 0)
                 .map_err(|e| prepend(e, idx.to_string()))?;
         }
         Ok(())
@@ -2368,8 +2332,7 @@ impl Arena {
         value: ZerxValue,
         depth: usize,
     ) -> Result<ZerxValue, ZerxError> {
-        let mut work = ExecutionWork::new();
-        self.parse_value(node_id, value, depth, &mut work, 0)
+        self.parse_value(node_id, value, depth, 0)
     }
 
     fn parse_value<'s>(
@@ -2377,7 +2340,6 @@ impl Arena {
         start: NodeId,
         value: ZerxValue,
         input_depth: usize,
-        work: &mut ExecutionWork,
         start_steps: usize,
     ) -> Result<ZerxValue, ZerxError> {
         let mut frames: Vec<ParseFrame<'s>> = Vec::new();
@@ -2392,10 +2354,6 @@ impl Arena {
                 }
                 if is_container_value(&value) && current_depth >= MAX_PARSE_DEPTH {
                     result = Some(Err(depth_error()));
-                    continue;
-                }
-                if let Err(err) = work.charge() {
-                    result = Some(Err(err));
                     continue;
                 }
                 let node = &self.nodes[node_id];

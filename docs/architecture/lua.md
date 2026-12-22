@@ -42,7 +42,8 @@
 - A `Bytes` value under a string-family schema (`string`, `enumerate`, `uri`, `url`, `literal(<String>)`) MUST be decoded as UTF-8 to produce `ZerxValue::String`; non-UTF-8 bytes MUST produce `ZerxValue::Bytes`, which the parse pass rejects with that schema's own error (`TYPE_MISMATCH`, or `INVALID_LITERAL` under `literal`), with no Lua-specific error code.
 - A `Bytes` value under `buffer` MUST be kept raw as `ZerxValue::Bytes` without any decode attempt.
 - Under a free conversion (`any`, `json`, `jsonschema`, an unknown passthrough key), a `Bytes` value MUST decode to `ZerxValue::String` when it is valid UTF-8 and stay `ZerxValue::Bytes` otherwise.
-- The transform pass MUST bound same-value schema steps and execution work independently of table nesting, returning fatal `PARSE_DEPTH_EXCEEDED` on exhaustion.
+- The transform pass MUST bound same-value schema steps independently of table nesting, restarting per child position and returning fatal `PARSE_DEPTH_EXCEEDED` on exhaustion.
+- Lua validation MUST NOT impose a fixed total-work cap based on input size.
 - The transform pass MUST refuse a table tree nested more than `MAX_PARSE_DEPTH` tables deep with `PARSE_DEPTH_EXCEEDED`, counting each table on the path once, whether a schema step unpacks it or it is freely converted, and counting it apart from the schema steps, so that `validate_lua` accepts exactly the value nesting `validate` accepts.
 - Schema-directed and free table traversal MUST remain stack-safe on the supported debug stack.
 - Candidate selection and fallback probes MUST propagate resource exhaustion without treating it as a nonmatching variant.

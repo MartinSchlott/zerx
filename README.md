@@ -25,7 +25,7 @@ Compile once and share `CompiledSchema` across threads. Builders remain infallib
 
 Imported arrays without `items` or `prefixItems` admit domain-valid elements. A present `prefixItems` (even empty) still closes the rest when `items` is absent; use explicit `items:false` for a closed array without a prefix. String-keyed Rust map descriptions emit object type and `additionalProperties`, without `format:record` or empty `properties`.
 
-Container nesting is bounded at 100 independently of same-value schema traversal. Ref/union chains have separate step/work guards; exhaustion returns `PARSE_DEPTH_EXCEEDED` through check, parse, views and Lua rather than a variant mismatch.
+Container nesting is bounded at 100 independently of same-value schema traversal. Ref/union chains have a same-value step guard that restarts at each child position; validation has no total-work cap based on input size. Navigation retains separate budgets. Guard exhaustion returns `PARSE_DEPTH_EXCEEDED` through check, parse, views and Lua rather than a variant mismatch.
 
 Schema views provide conservative subvalue navigation, checks and possible-type guidance. Successful child checks do not authorize mutation: edit with value pointers/Map operations and check the whole root. `Map` remains insertion ordered with indexed lookup and borrowed iteration; bytes remain distinct from integer arrays. Borrowed serde deserialization remains available.
 

@@ -54,6 +54,13 @@ severity: minor
 
 `scripts/verify` extracts the first libtest result for its summary. The derive-consumer fixture has an empty library target before its integration target, so the summary prints zero tests although the log records four integration tests passing. Gate exit status is correct; this is a display defect. Observed during native Rust type validation.
 
+### Building without Lua emits an unused root_id warning
+
+id: {new}
+severity: minor
+
+CompiledSchema::root_id in src/compiled.rs is used only by the Lua path, but the method itself is not feature-gated. Builds without the lua feature emit a dead_code warning; observed in the derive-consumer fixture log on Rust 1.98.1. All verification gates pass. Gate or remove the unused helper in a separate cleanup; no validation behavior defect was observed.
+
 ## In Progress
 
 id: zrx9bug0col0inprogress01

@@ -7342,3 +7342,229 @@ fn restricted_open_domain_depth_is_stack_safe() {
         .join()
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Z4 unbounded value size: validation never rejects a value for its size
+// ---------------------------------------------------------------------------
+
+// A plain integer schema evaluates one node per value; anyOf[string,integer]
+// evaluates the union and both variants for an integer. These sizes exceed the
+// removed 1,000,000-evaluation cap by at least ten percent while staying cheap
+// enough for ordinary unit suites.
+const Z4_PLAIN_VALUES: usize = 1_100_000;
+const Z4_ANYOF_VALUES: usize = 400_000;
+
+fn z4_compiled_json(doc: &serde_json::Value) -> CompiledSchema {
+    from_json_schema(doc)
+        .unwrap()
+        .compile()
+        .unwrap_or_else(|err| panic!("schema should compile: {err:?}"))
+}
+
+fn z4_large_int_array(len: usize) -> ZerxValue {
+    ZerxValue::Array((0..len).map(|i| ZerxValue::I64(i as i64)).collect())
+}
+
+fn z4_large_int_object(len: usize) -> ZerxValue {
+    let mut map = Map::new();
+    for i in 0..len {
+        map.insert(i.to_string(), ZerxValue::I64(i as i64));
+    }
+    ZerxValue::Object(map)
+}
+
+#[test]
+fn large_flat_array_and_object_values_pass_check_parse_and_views() {
+    let array_plain = z4_compiled_json(&serde_json::json!({
+        "type": "array",
+        "items": {"type": "integer"}
+    }));
+    let array_anyof = z4_compiled_json(&serde_json::json!({
+        "type": "array",
+        "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+    }));
+    let object_plain = z4_compiled_json(&serde_json::json!({
+        "type": "object",
+        "additionalProperties": {"type": "integer"}
+    }));
+    let object_anyof = z4_compiled_json(&serde_json::json!({
+        "type": "object",
+        "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+    }));
+
+    {
+        let value = z4_large_int_array(Z4_PLAIN_VALUES);
+        array_plain.check(&value).unwrap();
+        let parsed = array_plain.parse(value).unwrap();
+        let items = parsed.as_array().unwrap();
+        assert_eq!(items.len(), Z4_PLAIN_VALUES);
+        assert_eq!(
+            items[Z4_PLAIN_VALUES - 1],
+            ZerxValue::I64((Z4_PLAIN_VALUES - 1) as i64)
+        );
+    }
+    {
+        let value = z4_large_int_array(Z4_ANYOF_VALUES);
+        array_anyof.check(&value).unwrap();
+        let parsed = array_anyof.parse(value).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), Z4_ANYOF_VALUES);
+    }
+    {
+        let value = z4_large_int_object(Z4_PLAIN_VALUES);
+        object_plain.check(&value).unwrap();
+        let parsed = object_plain.parse(value).unwrap();
+        let entries = parsed.as_object().unwrap();
+        assert_eq!(entries.len(), Z4_PLAIN_VALUES);
+        let last = (Z4_PLAIN_VALUES - 1).to_string();
+        assert_eq!(
+            entries.get(&last).unwrap(),
+            &ZerxValue::I64((Z4_PLAIN_VALUES - 1) as i64)
+        );
+    }
+    {
+        let value = z4_large_int_object(Z4_ANYOF_VALUES);
+        object_anyof.check(&value).unwrap();
+        let parsed = object_anyof.parse(value).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), Z4_ANYOF_VALUES);
+    }
+
+    let view_schema = z4_compiled_json(&serde_json::json!({
+        "type": "object",
+        "properties": {
+            "plain": {"type": "array", "items": {"type": "integer"}},
+            "choice": {
+                "type": "array",
+                "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+            },
+            "entries": {
+                "type": "object",
+                "additionalProperties": {"type": "integer"}
+            },
+            "choiceEntries": {
+                "type": "object",
+                "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+            }
+        }
+    }));
+    let view = described_pos(view_schema.at_key("plain").unwrap(), "plain array view");
+    let value = z4_large_int_array(Z4_PLAIN_VALUES);
+    view.check(&value).unwrap();
+    drop(value);
+    let view = described_pos(view_schema.at_key("choice").unwrap(), "anyOf array view");
+    let value = z4_large_int_array(Z4_ANYOF_VALUES);
+    view.check(&value).unwrap();
+    drop(value);
+    let view = described_pos(view_schema.at_key("entries").unwrap(), "plain object view");
+    let value = z4_large_int_object(Z4_PLAIN_VALUES);
+    view.check(&value).unwrap();
+    drop(value);
+    let view = described_pos(
+        view_schema.at_key("choiceEntries").unwrap(),
+        "anyOf object view",
+    );
+    let value = z4_large_int_object(Z4_ANYOF_VALUES);
+    view.check(&value).unwrap();
+}
+
+#[test]
+fn large_default_values_compile_and_insert_on_parse() {
+    {
+        let array_default = z4_large_int_array(Z4_PLAIN_VALUES);
+        let array_schema: Schema = crate::object([(
+            "items",
+            s(crate::array(crate::number().int())
+                .default(array_default)
+                .optional()),
+        )])
+        .into();
+        let compiled = array_schema.compile().unwrap();
+        let parsed = compiled.parse(obj(vec![])).unwrap();
+        let items = parsed.get("items").unwrap().as_array().unwrap();
+        assert_eq!(items.len(), Z4_PLAIN_VALUES);
+        assert_eq!(
+            items[Z4_PLAIN_VALUES - 1],
+            ZerxValue::I64((Z4_PLAIN_VALUES - 1) as i64)
+        );
+    }
+    {
+        let object_default = z4_large_int_object(Z4_ANYOF_VALUES);
+        let entries_default = crate::object(std::iter::empty::<(&str, Schema)>())
+            .additional_properties(crate::union([s(crate::string()), s(crate::number().int())]))
+            .default(object_default)
+            .optional();
+        let object_schema: Schema = crate::object([("entries", s(entries_default))]).into();
+        let compiled = object_schema.compile().unwrap();
+        let parsed = compiled.parse(obj(vec![])).unwrap();
+        let entries = parsed.get("entries").unwrap().as_object().unwrap();
+        assert_eq!(entries.len(), Z4_ANYOF_VALUES);
+        let last = (Z4_ANYOF_VALUES - 1).to_string();
+        assert_eq!(
+            entries.get(&last).unwrap(),
+            &ZerxValue::I64((Z4_ANYOF_VALUES - 1) as i64)
+        );
+    }
+}
+
+const Z4_SHORT_CHAIN: usize = 32;
+const Z4_CHAIN_SIBLINGS: usize = 2048;
+
+fn z4_short_chain_defs(chain: usize) -> Vec<(String, Schema)> {
+    let mut defs = Vec::with_capacity(chain);
+    for i in 0..chain {
+        let node: Schema = if i + 1 == chain {
+            s(crate::number().int())
+        } else {
+            reference(format!("c{}", i + 1))
+        };
+        defs.push((format!("c{}", i), node));
+    }
+    defs
+}
+
+fn z4_short_chain() -> Schema {
+    reference("c0").with_definitions(z4_short_chain_defs(Z4_SHORT_CHAIN))
+}
+
+fn z4_sibling_values() -> ZerxValue {
+    ZerxValue::Array((0..Z4_CHAIN_SIBLINGS).map(|_| ZerxValue::I64(1)).collect())
+}
+
+#[test]
+fn same_value_steps_restart_at_every_sibling_position() {
+    let array_schema = compile(s(crate::array(z4_short_chain())));
+    let value = z4_sibling_values();
+    array_schema.check(&value).unwrap();
+    let parsed = array_schema.parse(z4_sibling_values()).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), Z4_CHAIN_SIBLINGS);
+
+    let object_schema = compile(Schema::from(
+        crate::object(std::iter::empty::<(&str, Schema)>()).additional_properties(z4_short_chain()),
+    ));
+    let object_value = z4_large_int_object(Z4_CHAIN_SIBLINGS);
+    object_schema.check(&object_value).unwrap();
+    let parsed = object_schema
+        .parse(z4_large_int_object(Z4_CHAIN_SIBLINGS))
+        .unwrap();
+    assert_eq!(parsed.as_object().unwrap().len(), Z4_CHAIN_SIBLINGS);
+
+    let view_schema = compile(Schema::from(crate::object([(
+        "items",
+        s(crate::array(z4_short_chain())),
+    )])));
+    let view = described_pos(view_schema.at_key("items").unwrap(), "chain array view");
+    view.check(&value).unwrap();
+
+    let default_schema: Schema = crate::object([(
+        "items",
+        s(crate::array(z4_short_chain())
+            .default(z4_sibling_values())
+            .optional()),
+    )])
+    .into();
+    let compiled = default_schema.compile().unwrap();
+    let parsed = compiled.parse(obj(vec![])).unwrap();
+    assert_eq!(
+        parsed.get("items").unwrap().as_array().unwrap().len(),
+        Z4_CHAIN_SIBLINGS
+    );
+}

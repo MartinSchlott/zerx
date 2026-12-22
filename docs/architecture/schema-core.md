@@ -74,7 +74,8 @@ None.
 - Parse MUST insert a validated optional default when absent; explicit null MUST NOT mean absence.
 - Refine MUST observe original input in check and transformed children/defaults/stripping in parse.
 - Container nesting MUST be counted independently of same-value schema transitions.
-- Same-value traversal and total execution work MUST have stack-safe bounds.
+- Same-value traversal MUST have stack-safe bounds that restart per value position without accumulating across siblings.
+- Validation MUST NOT reject valid values solely for input size through a fixed total-work cap.
 - Resource exhaustion MUST propagate as its own error through variants, compile-time default checks and SchemaView alternatives.
 - Union branches MUST have isolated state; anyOf MUST choose the first success.
 - oneOf MUST stop at the second success and return a unique transformed output only after exclusivity is established.
