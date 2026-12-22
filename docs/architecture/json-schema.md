@@ -59,6 +59,9 @@ None.
 - Bare-ref-plus-null anyOf MUST retain its source union representation so diagnostic paths and native fixpoints remain source-faithful.
 - Required membership MUST be independent of default annotations; required plus default MUST import legally and remain required.
 - Properties MUST coexist with schema-valued extras; prefixItems MUST coexist with typed/open/closed rest.
+- Without prefixItems, absent items MUST admit domain-valid array elements.
+- With prefixItems present, including an empty prefix, absent items MUST close the rest as a deliberate narrowing relative to JSON Schema.
+- Closed arrays without a prefix MUST export explicit items:false.
 - All examples and supported annotations MUST reconstruct without dropping entries.
 - Import MUST guard raw document depth before cloning/walking, including unused definitions and embedded payloads.
 - Raw document depth MUST be limited to 400 levels; schema/reference traversal and payload depth MUST retain their separate guards.
@@ -71,7 +74,8 @@ None.
 - Supported annotations and x-prefixed annotation keys MAY pass; forbidden assertion keywords MUST NOT bypass restriction through x-prefixes.
 - Property names and literal payload keys MUST NOT be interpreted as schema keywords.
 - Vocabulary checks MUST scan every schema position, including unused definitions.
-- Admitted-domain checks MUST apply recursively even under Any and implicit open extras/items.
+- Admitted-domain checks MUST cover descendants even under Any and implicit open extras/items.
+- Restricted-domain checks MUST bound caller-built container nesting without native recursion and return fatal `PARSE_DEPTH_EXCEEDED` on exhaustion.
 - Registered format predicates MUST be pure Send+Sync checks bound to strings or bytes; existing meanings MUST NOT be replaced.
 - Kind markers MUST retain fixed meaning; float MUST denote a numeric class rather than a user callback.
 - Caller strip disposition MUST remain nonserialized, affect parse only for closed extras and be supplied anew on import.

@@ -23,6 +23,10 @@ Compile once and share `CompiledSchema` across threads. Builders remain infallib
 
 `from_value_schema` imports native documents preserving bytes and full-range bounds. `from_json_schema` is an adapter to the same core. Both return builders. Compiled native export preserves representable documents; JSON export returns `Result` and refuses loss. Runtime predicates and caller stripping are not exported. Checked-fragment collisions retain their documented conservative fail-closed export boundary.
 
+Imported arrays without `items` or `prefixItems` admit domain-valid elements. A present `prefixItems` (even empty) still closes the rest when `items` is absent; use explicit `items:false` for a closed array without a prefix. String-keyed Rust map descriptions emit object type and `additionalProperties`, without `format:record` or empty `properties`.
+
+Container nesting is bounded at 100 independently of same-value schema traversal. Ref/union chains have separate step/work guards; exhaustion returns `PARSE_DEPTH_EXCEEDED` through check, parse, views and Lua rather than a variant mismatch.
+
 Schema views provide conservative subvalue navigation, checks and possible-type guidance. Successful child checks do not authorize mutation: edit with value pointers/Map operations and check the whole root. `Map` remains insertion ordered with indexed lookup and borrowed iteration; bytes remain distinct from integer arrays. Borrowed serde deserialization remains available.
 
 Native conversion consumes owned strings and buffers; `&T` conversion borrows its source and produces owned output. Enable `zerx = { path = "...", features = ["derive"] }` to use the optional macro (keep the dependency name `zerx`).

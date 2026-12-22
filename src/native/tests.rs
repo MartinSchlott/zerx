@@ -9,7 +9,10 @@ use std::sync::Arc;
 
 use super::describe::{Describe, DescribeContext, SchemaIdentity};
 use super::*;
-use crate::{from_value_schema, CompiledSchema, ErrorCode, Map, ZerxError, ZerxValue};
+use crate::{
+    from_value_schema, from_value_schema_with, CompiledSchema, ErrorCode, ImportOptions, Map,
+    ZerxError, ZerxValue,
+};
 
 fn compile_schema<T: Describe>() -> CompiledSchema {
     let schema = schema_for::<T>().expect("describe");
@@ -1509,4 +1512,56 @@ fn consistency_helper_reports_describe_import_and_compile_stages() {
     let error = consistency_check(CompileFailure).unwrap_err();
     assert_eq!(error.stage, ConsistencyStage::Compile);
     assert_eq!(error.error.code, ErrorCode::COMPILE_INVALID);
+}
+
+#[test]
+fn map_documents_are_object_extras_without_record_format() {
+    for schema_value in [
+        schema::<HashMap<String, i64>>(),
+        schema::<BTreeMap<String, i64>>(),
+    ] {
+        let map_obj = schema_value.as_object().expect("map document object");
+        assert_eq!(map_obj.len(), 2, "map document has only type and extras");
+        assert_eq!(
+            map_obj.get("type"),
+            Some(&ZerxValue::String("object".to_string()))
+        );
+        assert_eq!(
+            map_obj.get("additionalProperties"),
+            Some(&schema::<i64>()),
+            "map values keep the described element schema"
+        );
+        assert!(map_obj.get("format").is_none());
+        assert!(map_obj.get("properties").is_none());
+    }
+    assert_eq!(
+        schema::<HashMap<String, i64>>(),
+        schema::<BTreeMap<String, i64>>()
+    );
+
+    let map_schema_value = schema::<HashMap<String, i64>>();
+    let compiled = compile_schema::<HashMap<String, i64>>();
+    let mut good = Map::new();
+    good.insert("a".to_string(), ZerxValue::I64(1));
+    compiled.check(&ZerxValue::Object(good.clone())).unwrap();
+    let mut bad = Map::new();
+    bad.insert("a".to_string(), ZerxValue::String("x".to_string()));
+    assert!(compiled.check(&ZerxValue::Object(bad)).is_err());
+
+    // A consumer vocabulary that excludes the `record` format still admits
+    // the described map document; map semantics live on object extras alone.
+    let vocabulary = crate::vocabulary::Vocabulary::standard()
+        .restrict_formats(["json"])
+        .unwrap();
+    let restricted = from_value_schema_with(
+        &map_schema_value,
+        &ImportOptions {
+            strip_unknown: false,
+            vocabulary,
+        },
+    )
+    .unwrap()
+    .compile()
+    .unwrap();
+    restricted.check(&ZerxValue::Object(good)).unwrap();
 }

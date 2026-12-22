@@ -23,7 +23,7 @@ let _ = compiled.validate(&serde_json::json!({"name":"Ada"}))?;
 
 Check borrows and never inserts defaults or strips. Parse owns input and moves retained buffers; its refinements observe transformed children. Check refinements see original values. Required wins over defaults: missing required fails even when a default exists; mark fields optional when omission should receive a default. Explicit null never means absent. Existing object key order survives, defaults append in schema order.
 
-Unknown properties remain closed by default. Check rejects closed extras even when parse strip was selected. Parse prestrip/strip runs before required/default processing. Typed extras and open extras are retained. `record(T)` is typed extras without declared properties. Arrays combine prefix and rest; absent items closes rest, shorter prefixes remain valid unless minimum length forbids them. Tuples keep fixed length. All array kinds support uniqueness on the input before child transforms.
+Unknown properties remain closed by default. Check rejects closed extras even when parse strip was selected. Parse prestrip/strip runs before required/default processing. Typed extras and open extras are retained. `record(T)` is typed extras without declared properties. Arrays combine prefix and rest. Without prefixItems, absent items admits domain-valid elements, including when uniqueItems is present. With prefixItems present (including empty), absent items closes rest; this retains a deliberate narrowing relative to JSON Schema. Use explicit items:false for a closed array without a prefix. Shorter prefixes remain valid unless minimum length forbids them. Tuples keep fixed length. All array kinds support uniqueness on the input before child transforms.
 
 Integer class accepts integer variants only; `number().int()` rejects F64(1.0). Number accepts integers and finite floats; `format("float")` narrows to finite F64. Semantic equality collapses integer widths, distinguishes integers/floats, equates float zeros and leaves NaN unequal. `is_identical` compares exact variants/bits/order. Map iteration now yields borrowed `(&str, &ZerxValue)` pairs; key/value convenience iteration also borrows.
 
@@ -188,8 +188,16 @@ Adapter fields are required unless skipped; adapter plus skip is invalid. The ca
 
 Integers describe exact bounded integer classes. FromZerx reuses B2 exact numeric conversion and can accept exact integral F64 even though integer schemas reject F64. f32/f64 descriptions admit numbers, including integers; schema-valid integers beyond the target's exact representability may fail conversion. Nonfinite numeric output is refused. Char uses one Unicode scalar, Vec<u8> a byte-bounded integer array, Bytes a native buffer, and ZerxValue any admitted value.
 
+String-keyed HashMap and BTreeMap descriptions use only type:object and schema-valued additionalProperties; format:record and empty properties are omitted. Record builders and document format markers retain their meaning.
+
 Sets describe unique arrays. Output refuses Zerx-equality collisions and input refuses duplicates under target Rust equality, rather than silently discarding elements. HashMap/HashSet schema documents are deterministic; runtime ordering is not promised. Skipped fields lose data to Default. No universal Rust roundtrip guarantee covers these limits or standalone nested Option.
 
 `consistency_check` consumes a Rust value and returns its recovered type after Describe → import → compile → IntoZerx → check → FromZerx. `consistency_check_value` checks schema-valid native input before owned conversion. Errors carry the failed stage and underlying structured error.
 
 Lattice-facing wrappers can delegate fallible description and owned conversion while keeping their own value-domain restrictions, target resolution, Conversion context and withdrawal rules. Zerx adds no consumer context, Lattice dependency or claim that consumer blanket impls are coherent. Standalone Option/null and () do not become valid Lattice values by delegation. Borrowed consumer reads retain the serde bridge or consumer-owned APIs; no other project is changed here.
+
+## Validation resource limits
+
+The public container nesting bound remains 100. References and union/oneOf steps on the same input no longer consume that container depth. Internal guards bound same-value transitions (1024) and execution work (1,000,000 units); these are implementation safety limits rather than new public configuration. Exhaustion returns PARSE_DEPTH_EXCEEDED immediately, including through variants, compile-time default validation, SchemaView alternatives and Lua candidate selection. It cannot count as a mismatching branch. Recursive values with 64 containers and several reference/variant steps per container are supported on the 2 MiB debug stack.
+
+Restricted-domain Any/Json and implicit open positions also guard caller-built deep values with an iterative domain walk. Caller-held recursive Clone/Drop/Debug/Serialize limitations remain as tracked in docs/bug.kanban.md.

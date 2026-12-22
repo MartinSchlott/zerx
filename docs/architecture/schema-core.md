@@ -73,6 +73,9 @@ None.
 - Missing required MUST fail even with a default; missing optional MUST remain absent during check.
 - Parse MUST insert a validated optional default when absent; explicit null MUST NOT mean absence.
 - Refine MUST observe original input in check and transformed children/defaults/stripping in parse.
+- Container nesting MUST be counted independently of same-value schema transitions.
+- Same-value traversal and total execution work MUST have stack-safe bounds.
+- Resource exhaustion MUST propagate as its own error through variants, compile-time default checks and SchemaView alternatives.
 - Union branches MUST have isolated state; anyOf MUST choose the first success.
 - oneOf MUST stop at the second success and return a unique transformed output only after exclusivity is established.
 - Failed edits MUST NOT roll back caller mutation; transactional callers MUST stage or clone explicitly before root validation.

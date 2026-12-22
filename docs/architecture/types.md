@@ -61,7 +61,9 @@ None.
 - Omit MUST change shape; strip helpers MUST remain caller-side parse transformations and MUST NOT change check/export validity.
 - Read-only/write-only hints MUST influence only explicitly selected omit/strip helpers.
 - Array MUST combine a prefix with closed, open or schema-valued rest.
-- Absent items MUST close the rest; shorter prefixes MUST remain valid unless minimum length forbids them.
+- Absent items without prefixItems MUST leave array elements open within the vocabulary domain.
+- Present prefixItems, including an empty prefix, MUST close the rest when items is absent.
+- Shorter prefixes MUST remain valid unless minimum length forbids them.
 - Tuple MUST set equal minimum and maximum lengths to its prefix length.
 - Array length gates MUST precede element processing.
 - Unique-items MUST cover every array kind and compare the original effective input before child transforms.

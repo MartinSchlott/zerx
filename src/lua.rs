@@ -39,36 +39,27 @@ pub struct LuaTable {
 // Transform-pass depth guards
 // ---------------------------------------------------------------------------
 
-// Two independent bounds: `schema` counts schema steps exactly as the parse
-// engine does; `tables` counts Lua tables open on the current path (the value
-// depth), matching from_serialize's container limit.
+// Input/container nesting and same-value schema traversal are separate
+// bounds. `tables` counts Lua tables open on the current path, matching
+// from_serialize's container limit. Same-value steps and total work are
+// guarded inside `transform_value`, where heap continuation frames keep long
+// ref/union chains off the Rust stack.
 struct TransformCtx {
-    schema: usize,
     tables: usize,
+    work: usize,
 }
 
 impl TransformCtx {
     fn new() -> Self {
-        TransformCtx {
-            schema: 0,
-            tables: 0,
-        }
+        TransformCtx { tables: 0, work: 0 }
     }
 
-    fn enter_schema(&mut self) -> Result<(), ZerxError> {
-        self.schema += 1;
-        if self.schema > MAX_PARSE_DEPTH {
-            self.schema -= 1;
-            return Err(ZerxError::new(
-                ErrorCode::PARSE_DEPTH_EXCEEDED,
-                format!("parse depth exceeded maximum of {MAX_PARSE_DEPTH}"),
-            ));
+    fn charge_work(&mut self) -> Result<(), ZerxError> {
+        if self.work >= crate::compiled::MAX_EXECUTION_WORK {
+            return Err(crate::compiled::work_limit_error());
         }
+        self.work += 1;
         Ok(())
-    }
-
-    fn exit_schema(&mut self) {
-        self.schema -= 1;
     }
 
     fn enter_table(&mut self) -> Result<(), ZerxError> {
@@ -97,105 +88,125 @@ pub(crate) fn validate_lua(
 ) -> Result<ZerxValue, ZerxError> {
     let arena = compiled.arena();
     let mut ctx = TransformCtx::new();
-    let zv = transform_node(arena, compiled.root_id(), lua, &mut ctx)?;
+    let zv = transform_value(arena, compiled.root_id(), lua, &mut ctx, 0)?;
     arena.parse_node(compiled.root_id(), zv, 0)
 }
 
-fn transform_node(
-    arena: &Arena,
-    id: NodeId,
-    lua: &LuaValue,
+/// Transform one Lua value through a schema. Container descent and same-value
+/// ref/union chains both use explicit heap continuation frames, so neither
+/// the public container bound nor a rejected long chain can consume the Rust
+/// stack.
+fn transform_value<'a, 'l>(
+    arena: &'a Arena,
+    start: NodeId,
+    lua: &'l LuaValue,
     ctx: &mut TransformCtx,
+    start_steps: usize,
 ) -> Result<ZerxValue, ZerxError> {
-    ctx.enter_schema()?;
-    let node = &arena.nodes[id];
-    let unpacks = matches!(lua, LuaValue::Table(_))
-        && matches!(
-            node.kind,
-            NodeKind::Array(_) | NodeKind::Tuple(_) | NodeKind::Record(_) | NodeKind::Object(_)
-        );
-    if unpacks {
-        if let Err(e) = ctx.enter_table() {
-            ctx.exit_schema();
-            return Err(e);
-        }
+    enum ChildTask<'l> {
+        Transform { node_id: NodeId, lua: &'l LuaValue },
+        FreeConvert { lua: &'l LuaValue },
+        Null,
     }
-    let result = transform_kind(arena, id, lua, ctx);
-    if unpacks {
-        ctx.exit_table();
-    }
-    ctx.exit_schema();
-    result
-}
 
-fn transform_kind(
-    arena: &Arena,
-    id: NodeId,
-    lua: &LuaValue,
-    ctx: &mut TransformCtx,
-) -> Result<ZerxValue, ZerxError> {
-    let node = &arena.nodes[id];
-    match &node.kind {
-        NodeKind::Ref(target) => transform_node(arena, *target, lua, ctx),
-        NodeKind::String | NodeKind::Enum(_) | NodeKind::Uri | NodeKind::Url => match lua {
-            LuaValue::Bytes(b) => Ok(bytes_to_string_or_bytes(b)),
-            LuaValue::Table(_) => free_convert(lua, ctx),
-            _ => Ok(base_convert(lua)),
-        },
-        NodeKind::Literal(c) => {
-            if matches!(c, ZerxValue::String(_)) {
-                match lua {
-                    LuaValue::Bytes(b) => Ok(bytes_to_string_or_bytes(b)),
-                    LuaValue::Table(_) => free_convert(lua, ctx),
-                    _ => Ok(base_convert(lua)),
-                }
-            } else {
-                match lua {
-                    LuaValue::Table(_) => free_convert(lua, ctx),
-                    _ => Ok(base_convert(lua)),
+    enum ContainerOut {
+        Array(Vec<ZerxValue>),
+        Object(Map),
+    }
+
+    impl ContainerOut {
+        fn push(&mut self, segment: &str, value: ZerxValue) {
+            match self {
+                ContainerOut::Array(out) => out.push(value),
+                ContainerOut::Object(out) => {
+                    out.insert(segment.to_owned(), value);
                 }
             }
         }
-        NodeKind::Buffer => match lua {
-            LuaValue::Bytes(b) => Ok(ZerxValue::Bytes(b.clone())),
-            LuaValue::Table(_) => free_convert(lua, ctx),
-            _ => Ok(base_convert(lua)),
-        },
-        NodeKind::Any | NodeKind::Json | NodeKind::JsonSchema => free_convert(lua, ctx),
-        NodeKind::Number { .. } | NodeKind::Boolean | NodeKind::Null => match lua {
-            LuaValue::Table(_) => free_convert(lua, ctx),
-            _ => Ok(base_convert(lua)),
-        },
-        NodeKind::Array(array) => match lua {
-            LuaValue::Table(t) => {
+    }
+
+    enum ContainerAdvance<'l> {
+        Eval(NodeId, &'l LuaValue),
+        Finished(ZerxValue),
+        Error(ZerxError),
+    }
+
+    fn advance_container<'l>(
+        out: &mut ContainerOut,
+        tasks: &[(String, ChildTask<'l>)],
+        next: &mut usize,
+        ctx: &mut TransformCtx,
+    ) -> ContainerAdvance<'l> {
+        while *next < tasks.len() {
+            let segment = &tasks[*next].0;
+            match &tasks[*next].1 {
+                ChildTask::Null => {
+                    out.push(segment, ZerxValue::Null);
+                    *next += 1;
+                }
+                ChildTask::FreeConvert { lua } => match free_convert(lua, ctx) {
+                    Ok(value) => {
+                        out.push(segment, value);
+                        *next += 1;
+                    }
+                    Err(e) => return ContainerAdvance::Error(prepend(e, segment.clone())),
+                },
+                ChildTask::Transform { node_id, lua } => {
+                    return ContainerAdvance::Eval(*node_id, lua);
+                }
+            }
+        }
+        let finished = match std::mem::replace(out, ContainerOut::Array(Vec::new())) {
+            ContainerOut::Array(out) => ZerxValue::Array(out),
+            ContainerOut::Object(out) => ZerxValue::Object(out),
+        };
+        ContainerAdvance::Finished(finished)
+    }
+
+    enum Build<'l> {
+        Immediate(ZerxValue),
+        Tasks(ContainerOut, Vec<(String, ChildTask<'l>)>),
+    }
+
+    fn build_container<'a, 'l>(
+        arena: &'a Arena,
+        id: NodeId,
+        lua: &'l LuaValue,
+    ) -> Result<Build<'l>, ZerxError> {
+        let node = &arena.nodes[id];
+        match (&node.kind, lua) {
+            (NodeKind::Array(array), LuaValue::Table(t)) => {
                 if !t.hash.is_empty() {
                     return Err(ZerxError::new(
                         ErrorCode::LUA_SHAPE_MISMATCH,
                         "table has a hash part; expected a pure sequence for array",
                     ));
                 }
-                let mut out = Vec::with_capacity(t.array.len());
+                let mut tasks = Vec::with_capacity(t.array.len());
                 for (idx, elem) in t.array.iter().enumerate() {
-                    let result = if idx < array.prefix.len() {
-                        transform_node(arena, array.prefix[idx], elem, ctx)
+                    let task = if idx < array.prefix.len() {
+                        ChildTask::Transform {
+                            node_id: array.prefix[idx],
+                            lua: elem,
+                        }
                     } else {
                         match &array.rest {
-                            CompiledRest::Closed => Ok(ZerxValue::Null),
-                            CompiledRest::Open => free_convert(elem, ctx),
-                            CompiledRest::Schema(rest) => transform_node(arena, *rest, elem, ctx),
+                            CompiledRest::Closed => ChildTask::Null,
+                            CompiledRest::Open => ChildTask::FreeConvert { lua: elem },
+                            CompiledRest::Schema(rest) => ChildTask::Transform {
+                                node_id: *rest,
+                                lua: elem,
+                            },
                         }
                     };
-                    match result {
-                        Ok(v) => out.push(v),
-                        Err(e) => return Err(prepend(e, idx.to_string())),
-                    }
+                    tasks.push((idx.to_string(), task));
                 }
-                Ok(ZerxValue::Array(out))
+                Ok(Build::Tasks(
+                    ContainerOut::Array(Vec::with_capacity(t.array.len())),
+                    tasks,
+                ))
             }
-            _ => Ok(base_convert(lua)),
-        },
-        NodeKind::Tuple(items) => match lua {
-            LuaValue::Table(t) => {
+            (NodeKind::Tuple(items), LuaValue::Table(t)) => {
                 if !t.hash.is_empty() {
                     return Err(ZerxError::new(
                         ErrorCode::LUA_SHAPE_MISMATCH,
@@ -203,52 +214,58 @@ fn transform_kind(
                     ));
                 }
                 if t.array.len() != items.len() {
-                    return Ok(ZerxValue::Array(vec![ZerxValue::Null; t.array.len()]));
+                    return Ok(Build::Immediate(ZerxValue::Array(vec![
+                        ZerxValue::Null;
+                        t.array.len()
+                    ])));
                 }
-                let mut out = Vec::with_capacity(items.len());
+                let mut tasks = Vec::with_capacity(items.len());
                 for (idx, (schema, elem)) in items.iter().zip(t.array.iter()).enumerate() {
-                    match transform_node(arena, *schema, elem, ctx) {
-                        Ok(v) => out.push(v),
-                        Err(e) => return Err(prepend(e, idx.to_string())),
-                    }
+                    tasks.push((
+                        idx.to_string(),
+                        ChildTask::Transform {
+                            node_id: *schema,
+                            lua: elem,
+                        },
+                    ));
                 }
-                Ok(ZerxValue::Array(out))
+                Ok(Build::Tasks(
+                    ContainerOut::Array(Vec::with_capacity(t.array.len())),
+                    tasks,
+                ))
             }
-            _ => Ok(base_convert(lua)),
-        },
-        NodeKind::Record(inner) => match lua {
-            LuaValue::Table(t) => {
+            (NodeKind::Record(inner), LuaValue::Table(t)) => {
                 if !t.array.is_empty() {
                     return Err(ZerxError::new(
                         ErrorCode::LUA_SHAPE_MISMATCH,
                         "table has an array part; expected a pure hash for record",
                     ));
                 }
-                let mut decoded: Vec<(String, &LuaValue)> = Vec::with_capacity(t.hash.len());
+                let mut decoded: Vec<(String, &'l LuaValue)> = Vec::with_capacity(t.hash.len());
                 for (idx, (k, v)) in t.hash.iter().enumerate() {
                     let key = decode_key(k).map_err(|e| prepend(e, idx.to_string()))?;
                     decoded.push((key, v));
                 }
-                let mut output = Map::new();
+                let mut tasks = Vec::with_capacity(decoded.len());
                 for (key, lua_val) in decoded {
-                    match transform_node(arena, *inner, lua_val, ctx) {
-                        Ok(val) => output.insert(key.clone(), val),
-                        Err(e) => return Err(prepend(e, key)),
-                    }
+                    tasks.push((
+                        key,
+                        ChildTask::Transform {
+                            node_id: *inner,
+                            lua: lua_val,
+                        },
+                    ));
                 }
-                Ok(ZerxValue::Object(output))
+                Ok(Build::Tasks(ContainerOut::Object(Map::new()), tasks))
             }
-            _ => Ok(base_convert(lua)),
-        },
-        NodeKind::Object(obj) => match lua {
-            LuaValue::Table(t) => {
+            (NodeKind::Object(obj), LuaValue::Table(t)) => {
                 if !t.array.is_empty() {
                     return Err(ZerxError::new(
                         ErrorCode::LUA_SHAPE_MISMATCH,
                         "table has an array part; expected a pure hash for object",
                     ));
                 }
-                let mut decoded: Vec<(String, &LuaValue)> = Vec::with_capacity(t.hash.len());
+                let mut decoded: Vec<(String, &'l LuaValue)> = Vec::with_capacity(t.hash.len());
                 for (idx, (k, v)) in t.hash.iter().enumerate() {
                     let key = decode_key(k).map_err(|e| prepend(e, idx.to_string()))?;
                     decoded.push((key, v));
@@ -262,110 +279,433 @@ fn transform_kind(
                     for (k, _) in &decoded {
                         placeholder.insert(k.clone(), ZerxValue::Null);
                     }
-                    return Ok(ZerxValue::Object(placeholder));
+                    return Ok(Build::Immediate(ZerxValue::Object(placeholder)));
                 }
-                let mut output = Map::new();
+                let mut tasks = Vec::new();
                 for (key, field_id) in &obj.shape {
                     if is_stripped(key) {
                         continue;
                     }
                     if let Some(lua_val) = decoded.iter().find(|(k, _)| k == key).map(|(_, v)| *v) {
-                        match transform_node(arena, *field_id, lua_val, ctx) {
-                            Ok(v) => output.insert(key.clone(), v),
-                            Err(e) => return Err(prepend(e, key.clone())),
-                        }
+                        tasks.push((
+                            key.clone(),
+                            ChildTask::Transform {
+                                node_id: *field_id,
+                                lua: lua_val,
+                            },
+                        ));
                     }
                 }
                 for (key, lua_val) in &decoded {
                     if is_stripped(key) || obj.shape_index.contains_key(key.as_str()) {
                         continue;
                     }
-                    let result = match &obj.extras {
+                    let task = match &obj.extras {
                         CompiledExtras::Closed => continue,
-                        CompiledExtras::Open => free_convert(lua_val, ctx),
-                        CompiledExtras::Schema(extra) => {
-                            transform_node(arena, *extra, lua_val, ctx)
-                        }
+                        CompiledExtras::Open => ChildTask::FreeConvert { lua: lua_val },
+                        CompiledExtras::Schema(extra) => ChildTask::Transform {
+                            node_id: *extra,
+                            lua: lua_val,
+                        },
                     };
-                    match result {
-                        Ok(v) => output.insert(key.clone(), v),
-                        Err(e) => return Err(prepend(e, key.clone())),
-                    }
+                    tasks.push((key.clone(), task));
                 }
-                Ok(ZerxValue::Object(output))
+                Ok(Build::Tasks(ContainerOut::Object(Map::new()), tasks))
             }
-            _ => Ok(base_convert(lua)),
+            _ => unreachable!("build_container called only for unpacking container kinds"),
+        }
+    }
+
+    enum LuaFrame<'a, 'l> {
+        Union {
+            id: NodeId,
+            lua: &'l LuaValue,
+            variants: &'a [NodeId],
+            next_index: usize,
+            errors: Vec<ZerxError>,
+            steps: usize,
         },
-        NodeKind::Union(variants) => {
-            let mut errors = Vec::with_capacity(variants.len());
-            for variant in variants {
-                match transform_node(arena, *variant, lua, ctx) {
-                    Ok(transformed) => match arena.parse_node(*variant, transformed.clone(), 0) {
-                        Ok(_) => return Ok(transformed),
-                        Err(e) => errors.push(e),
-                    },
-                    Err(e) => errors.push(e),
-                }
-            }
-            let err = ZerxError::union(Vec::new(), errors);
-            let candidate = free_convert(lua, ctx).ok();
-            defer_semantic_error(arena, id, candidate, err)
-        }
-        NodeKind::OneOf(variants) => {
-            let mut successes: Vec<ZerxValue> = Vec::with_capacity(variants.len());
-            let mut errors = Vec::with_capacity(variants.len());
-            for variant in variants {
-                match transform_node(arena, *variant, lua, ctx) {
-                    Ok(transformed) => match arena.parse_node(*variant, transformed.clone(), 0) {
-                        Ok(_) => successes.push(transformed),
-                        Err(e) => errors.push(e),
-                    },
-                    Err(e) => errors.push(e),
-                }
-            }
-            match successes.len() {
-                1 => Ok(successes.pop().expect("one success collected")),
-                0 => {
-                    let err = ZerxError::union(Vec::new(), errors);
-                    let candidate = free_convert(lua, ctx).ok();
-                    defer_semantic_error(arena, id, candidate, err)
-                }
-                n => {
-                    let err = crate::types::one_of_ambiguous_error(n);
-                    defer_semantic_error(arena, id, successes.into_iter().next(), err)
-                }
-            }
-        }
-        NodeKind::DiscriminatedUnion(body) => match lua {
-            LuaValue::Table(t) => {
-                let disc_lua = t.hash.iter().find(|(k, _)| {
-                    matches!(k, LuaValue::Bytes(b) if b.as_slice() == body.key.as_bytes())
-                }).map(|(_, v)| v);
-                match disc_lua {
-                    None => Ok(ZerxValue::Object(Map::new())),
-                    Some(disc_val) => {
-                        let (disc_key_opt, placeholder) = lua_discriminant_map(disc_val);
-                        match disc_key_opt {
-                            None => {
-                                let mut obj = Map::new();
-                                obj.insert(body.key.clone(), placeholder);
-                                Ok(ZerxValue::Object(obj))
-                            }
-                            Some(disc_key) => match body.map.get(&disc_key) {
-                                Some(&idx) => transform_node(arena, body.variants[idx], lua, ctx),
-                                None => {
-                                    let mut obj = Map::new();
-                                    obj.insert(body.key.clone(), placeholder);
-                                    Ok(ZerxValue::Object(obj))
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-            _ => Ok(base_convert(lua)),
+        OneOf {
+            id: NodeId,
+            lua: &'l LuaValue,
+            variants: &'a [NodeId],
+            next_index: usize,
+            errors: Vec<ZerxError>,
+            successes: Vec<ZerxValue>,
+            steps: usize,
+        },
+        Container {
+            out: ContainerOut,
+            tasks: Vec<(String, ChildTask<'l>)>,
+            next: usize,
         },
     }
+
+    let mut frames: Vec<LuaFrame<'a, 'l>> = Vec::new();
+    let mut next: Option<(NodeId, &'l LuaValue, usize)> = Some((start, lua, start_steps));
+    let mut result: Option<Result<ZerxValue, ZerxError>> = None;
+    loop {
+        if let Some((id, current_lua, steps)) = next.take() {
+            if steps > crate::compiled::MAX_SAME_VALUE_STEPS {
+                result = Some(Err(crate::compiled::same_value_limit_error()));
+                continue;
+            }
+            if let Err(err) = ctx.charge_work() {
+                result = Some(Err(err));
+                continue;
+            }
+            let node = &arena.nodes[id];
+            let unpacks = matches!(current_lua, LuaValue::Table(_))
+                && matches!(
+                    node.kind,
+                    NodeKind::Array(_)
+                        | NodeKind::Tuple(_)
+                        | NodeKind::Record(_)
+                        | NodeKind::Object(_)
+                );
+            if unpacks {
+                if let Err(err) = ctx.enter_table() {
+                    result = Some(Err(err));
+                    continue;
+                }
+                match build_container(arena, id, current_lua) {
+                    Err(err) => {
+                        ctx.exit_table();
+                        result = Some(Err(err));
+                    }
+                    Ok(Build::Immediate(value)) => {
+                        ctx.exit_table();
+                        result = Some(Ok(value));
+                    }
+                    Ok(Build::Tasks(out, tasks)) => {
+                        frames.push(LuaFrame::Container {
+                            out,
+                            tasks,
+                            next: 0,
+                        });
+                        let start_eval = match frames.last_mut() {
+                            Some(LuaFrame::Container { out, tasks, next }) => {
+                                match advance_container(out, tasks, next, ctx) {
+                                    ContainerAdvance::Eval(node_id, child_lua) => {
+                                        Some((node_id, child_lua))
+                                    }
+                                    ContainerAdvance::Finished(value) => {
+                                        frames.pop();
+                                        ctx.exit_table();
+                                        result = Some(Ok(value));
+                                        None
+                                    }
+                                    ContainerAdvance::Error(err) => {
+                                        frames.pop();
+                                        ctx.exit_table();
+                                        result = Some(Err(err));
+                                        None
+                                    }
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        if let Some((node_id, child_lua)) = start_eval {
+                            next = Some((node_id, child_lua, 0));
+                            // Keep the container frame on the stack; the child
+                            // evaluation runs next and returns its outcome here.
+                        }
+                    }
+                }
+                continue;
+            }
+            match &node.kind {
+                NodeKind::Ref(target) => {
+                    next = Some((*target, current_lua, steps + 1));
+                }
+                NodeKind::Union(variants) => {
+                    let variant_steps = steps + 1;
+                    if variants.is_empty() {
+                        result = Some(union_fallback(arena, id, current_lua, Vec::new(), ctx));
+                    } else {
+                        frames.push(LuaFrame::Union {
+                            id,
+                            lua: current_lua,
+                            variants,
+                            next_index: 1,
+                            errors: Vec::new(),
+                            steps: variant_steps,
+                        });
+                        next = Some((variants[0], current_lua, variant_steps));
+                    }
+                }
+                NodeKind::OneOf(variants) => {
+                    let variant_steps = steps + 1;
+                    if variants.is_empty() {
+                        result = Some(union_fallback(arena, id, current_lua, Vec::new(), ctx));
+                    } else {
+                        frames.push(LuaFrame::OneOf {
+                            id,
+                            lua: current_lua,
+                            variants,
+                            next_index: 1,
+                            errors: Vec::new(),
+                            successes: Vec::new(),
+                            steps: variant_steps,
+                        });
+                        next = Some((variants[0], current_lua, variant_steps));
+                    }
+                }
+                NodeKind::DiscriminatedUnion(body) => match current_lua {
+                    LuaValue::Table(t) => {
+                        let disc_lua = t
+                            .hash
+                            .iter()
+                            .find(|(k, _)| {
+                                matches!(k, LuaValue::Bytes(b) if b.as_slice() == body.key.as_bytes())
+                            })
+                            .map(|(_, v)| v);
+                        match disc_lua {
+                            None => result = Some(Ok(ZerxValue::Object(Map::new()))),
+                            Some(disc_val) => {
+                                let (disc_key_opt, placeholder) = lua_discriminant_map(disc_val);
+                                match disc_key_opt {
+                                    None => {
+                                        let mut obj = Map::new();
+                                        obj.insert(body.key.clone(), placeholder);
+                                        result = Some(Ok(ZerxValue::Object(obj)));
+                                    }
+                                    Some(disc_key) => match body.map.get(&disc_key) {
+                                        Some(&idx) => {
+                                            next =
+                                                Some((body.variants[idx], current_lua, steps + 1));
+                                        }
+                                        None => {
+                                            let mut obj = Map::new();
+                                            obj.insert(body.key.clone(), placeholder);
+                                            result = Some(Ok(ZerxValue::Object(obj)));
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    _ => result = Some(Ok(base_convert(current_lua))),
+                },
+                NodeKind::String | NodeKind::Enum(_) | NodeKind::Uri | NodeKind::Url => {
+                    result = Some(match current_lua {
+                        LuaValue::Bytes(b) => Ok(bytes_to_string_or_bytes(b)),
+                        LuaValue::Table(_) => free_convert(current_lua, ctx),
+                        _ => Ok(base_convert(current_lua)),
+                    });
+                }
+                NodeKind::Literal(c) => {
+                    result = Some(if matches!(c, ZerxValue::String(_)) {
+                        match current_lua {
+                            LuaValue::Bytes(b) => Ok(bytes_to_string_or_bytes(b)),
+                            LuaValue::Table(_) => free_convert(current_lua, ctx),
+                            _ => Ok(base_convert(current_lua)),
+                        }
+                    } else {
+                        match current_lua {
+                            LuaValue::Table(_) => free_convert(current_lua, ctx),
+                            _ => Ok(base_convert(current_lua)),
+                        }
+                    });
+                }
+                NodeKind::Buffer => {
+                    result = Some(match current_lua {
+                        LuaValue::Bytes(b) => Ok(ZerxValue::Bytes(b.clone())),
+                        LuaValue::Table(_) => free_convert(current_lua, ctx),
+                        _ => Ok(base_convert(current_lua)),
+                    });
+                }
+                NodeKind::Any | NodeKind::Json | NodeKind::JsonSchema => {
+                    result = Some(free_convert(current_lua, ctx));
+                }
+                NodeKind::Number { .. } | NodeKind::Boolean | NodeKind::Null => {
+                    result = Some(match current_lua {
+                        LuaValue::Table(_) => free_convert(current_lua, ctx),
+                        _ => Ok(base_convert(current_lua)),
+                    });
+                }
+                NodeKind::Array(_)
+                | NodeKind::Tuple(_)
+                | NodeKind::Record(_)
+                | NodeKind::Object(_) => {
+                    result = Some(Ok(base_convert(current_lua)));
+                }
+            }
+        } else {
+            let outcome = result.take().expect("transform result to deliver");
+            let Some(frame) = frames.pop() else {
+                return outcome;
+            };
+            match frame {
+                LuaFrame::Union {
+                    id,
+                    lua,
+                    variants,
+                    next_index,
+                    mut errors,
+                    steps,
+                } => match outcome {
+                    Ok(transformed) => {
+                        match arena.parse_node(variants[next_index - 1], transformed.clone(), 0) {
+                            Ok(_) => {
+                                result = Some(Ok(transformed));
+                            }
+                            Err(e) if crate::compiled::is_resource_exhaustion(&e) => {
+                                result = Some(Err(e));
+                            }
+                            Err(e) => {
+                                errors.push(e);
+                                if next_index < variants.len() {
+                                    frames.push(LuaFrame::Union {
+                                        id,
+                                        lua,
+                                        variants,
+                                        next_index: next_index + 1,
+                                        errors,
+                                        steps,
+                                    });
+                                    next = Some((variants[next_index], lua, steps));
+                                } else {
+                                    result = Some(union_fallback(arena, id, lua, errors, ctx));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if crate::compiled::is_resource_exhaustion(&e) {
+                            result = Some(Err(e));
+                        } else {
+                            errors.push(e);
+                            if next_index < variants.len() {
+                                frames.push(LuaFrame::Union {
+                                    id,
+                                    lua,
+                                    variants,
+                                    next_index: next_index + 1,
+                                    errors,
+                                    steps,
+                                });
+                                next = Some((variants[next_index], lua, steps));
+                            } else {
+                                result = Some(union_fallback(arena, id, lua, errors, ctx));
+                            }
+                        }
+                    }
+                },
+                LuaFrame::OneOf {
+                    id,
+                    lua,
+                    variants,
+                    next_index,
+                    mut errors,
+                    mut successes,
+                    steps,
+                } => {
+                    let mut advance = true;
+                    match outcome {
+                        Ok(transformed) => {
+                            match arena.parse_node(variants[next_index - 1], transformed.clone(), 0)
+                            {
+                                Ok(_) => successes.push(transformed),
+                                Err(e) if crate::compiled::is_resource_exhaustion(&e) => {
+                                    result = Some(Err(e));
+                                    advance = false;
+                                }
+                                Err(e) => errors.push(e),
+                            }
+                        }
+                        Err(e) => {
+                            if crate::compiled::is_resource_exhaustion(&e) {
+                                result = Some(Err(e));
+                                advance = false;
+                            } else {
+                                errors.push(e);
+                            }
+                        }
+                    }
+                    if advance {
+                        if next_index < variants.len() {
+                            frames.push(LuaFrame::OneOf {
+                                id,
+                                lua,
+                                variants,
+                                next_index: next_index + 1,
+                                errors,
+                                successes,
+                                steps,
+                            });
+                            next = Some((variants[next_index], lua, steps));
+                        } else {
+                            result = Some(match successes.len() {
+                                1 => Ok(successes.pop().expect("one success collected")),
+                                0 => union_fallback(arena, id, lua, errors, ctx),
+                                n => {
+                                    let err = crate::types::one_of_ambiguous_error(n);
+                                    defer_semantic_error(
+                                        arena,
+                                        id,
+                                        successes.into_iter().next(),
+                                        err,
+                                    )
+                                }
+                            });
+                        }
+                    }
+                }
+                LuaFrame::Container {
+                    mut out,
+                    tasks,
+                    next: mut next_idx,
+                } => {
+                    let segment = tasks[next_idx].0.clone();
+                    match outcome {
+                        Err(e) => {
+                            ctx.exit_table();
+                            result = Some(Err(prepend(e, segment)));
+                        }
+                        Ok(value) => {
+                            out.push(&segment, value);
+                            next_idx += 1;
+                            match advance_container(&mut out, &tasks, &mut next_idx, ctx) {
+                                ContainerAdvance::Eval(node_id, child_lua) => {
+                                    frames.push(LuaFrame::Container {
+                                        out,
+                                        tasks,
+                                        next: next_idx,
+                                    });
+                                    next = Some((node_id, child_lua, 0));
+                                }
+                                ContainerAdvance::Finished(value) => {
+                                    ctx.exit_table();
+                                    result = Some(Ok(value));
+                                }
+                                ContainerAdvance::Error(err) => {
+                                    ctx.exit_table();
+                                    result = Some(Err(err));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn union_fallback(
+    arena: &Arena,
+    id: NodeId,
+    lua: &LuaValue,
+    errors: Vec<ZerxError>,
+    ctx: &mut TransformCtx,
+) -> Result<ZerxValue, ZerxError> {
+    let err = ZerxError::union(Vec::new(), errors);
+    let candidate = match free_convert(lua, ctx) {
+        Ok(v) => Some(v),
+        Err(e) if crate::compiled::is_resource_exhaustion(&e) => return Err(e),
+        Err(_) => None,
+    };
+    defer_semantic_error(arena, id, candidate, err)
 }
 
 fn defer_semantic_error(
@@ -375,8 +715,12 @@ fn defer_semantic_error(
     err: ZerxError,
 ) -> Result<ZerxValue, ZerxError> {
     match candidate {
-        Some(v) if arena.parse_node(id, v.clone(), 0).is_err() => Ok(v),
-        _ => Err(err),
+        Some(v) => match arena.parse_node(id, v.clone(), 0) {
+            Ok(_) => Err(err),
+            Err(parse_err) if crate::compiled::is_resource_exhaustion(&parse_err) => Err(parse_err),
+            Err(_) => Ok(v),
+        },
+        None => Err(err),
     }
 }
 
@@ -1871,9 +2215,9 @@ mod tests {
 
     #[test]
     fn schema_steps_and_free_tables_together_stay_on_a_small_stack() {
-        // The worst case the two separate bounds allow: the schema-step limit
-        // used up by non-container steps, then the value-depth limit used up by
-        // freely converted tables beneath them.
+        // Same-value schema steps and free-converted table depth are separate
+        // bounds. The union wrappers stay within the same-value budget, while
+        // the input tables are checked against the public container bound.
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
@@ -1886,15 +2230,196 @@ mod tests {
                     .unwrap()
                     .validate_lua(&lua_seqs(MAX_PARSE_DEPTH))
                     .is_ok());
-                // Refused; the union reports its variants' depth error as a mismatch.
-                assert!(schema
+                let err = schema
                     .compile()
                     .unwrap()
                     .validate_lua(&lua_seqs(MAX_PARSE_DEPTH + 1))
-                    .is_err());
+                    .unwrap_err();
+                assert_eq!(err.code, ErrorCode::PARSE_DEPTH_EXCEEDED);
             })
             .expect("spawn deep-test thread")
             .join()
             .expect("deep-test thread panicked");
+    }
+
+    fn lua_recursive_node_doc(root: &str, aliases: usize, anyof_extra: usize) -> serde_json::Value {
+        let mut defs = serde_json::Map::new();
+        for i in 0..aliases {
+            let target = if i == 0 {
+                "#/$defs/node".to_string()
+            } else {
+                format!("#/$defs/alias{}", i - 1)
+            };
+            defs.insert(format!("alias{i}"), serde_json::json!({"$ref": target}));
+        }
+        let mut child = if aliases == 0 {
+            serde_json::json!({"$ref": "#/$defs/node"})
+        } else {
+            serde_json::json!({"$ref": format!("#/$defs/alias{}", aliases - 1)})
+        };
+        for _ in 0..anyof_extra {
+            child = serde_json::json!({"anyOf": [child]});
+        }
+        let child = serde_json::json!({"anyOf": [child]});
+        defs.insert(
+            "node".to_string(),
+            serde_json::json!({"type": "object", "properties": {"c": child}}),
+        );
+        match root {
+            "ref" => serde_json::json!({"$ref": "#/$defs/node", "$defs": defs}),
+            "anyof_open" => serde_json::json!({
+                "anyOf": [
+                    {"$ref": "#/$defs/node"},
+                    {"type": "object", "additionalProperties": true}
+                ],
+                "$defs": defs
+            }),
+            "oneof_open" => serde_json::json!({
+                "oneOf": [
+                    {"$ref": "#/$defs/node"},
+                    {"type": "object", "additionalProperties": true}
+                ],
+                "$defs": defs
+            }),
+            other => panic!("unknown recursive node root {other}"),
+        }
+    }
+
+    fn lua_nested_node_table(wrappers: usize) -> LuaValue {
+        let mut value = table(vec![], vec![]);
+        for _ in 0..wrappers {
+            value = table(vec![], vec![hash_entry("c", value)]);
+        }
+        value
+    }
+
+    fn lua_nested_arrays(wrappers: usize) -> LuaValue {
+        let mut value = table(vec![], vec![]);
+        for _ in 0..wrappers {
+            value = table(vec![value], vec![]);
+        }
+        value
+    }
+
+    fn lua_long_chain_defs(length: usize) -> serde_json::Map<String, serde_json::Value> {
+        let mut defs = serde_json::Map::new();
+        for i in 0..length {
+            let node = if i + 1 == length {
+                serde_json::json!({"type": "string"})
+            } else {
+                serde_json::json!({"$ref": format!("#/$defs/d{}", i + 1)})
+            };
+            defs.insert(format!("d{i}"), node);
+        }
+        defs
+    }
+
+    #[test]
+    fn commissioned_lua_recursive_node_and_boundaries_stay_inside_2mb_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let plain = crate::from_json_schema(&lua_recursive_node_doc("ref", 3, 2))
+                    .unwrap()
+                    .compile()
+                    .unwrap();
+                for depth in [32, 33, 34, 64, 99] {
+                    let lua = lua_nested_node_table(depth);
+                    let converted = plain.validate_lua(&lua).unwrap();
+                    assert!(matches!(converted, ZerxValue::Object(_)));
+                }
+                let too_deep = lua_nested_node_table(100);
+                assert_eq!(
+                    plain.validate_lua(&too_deep).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+
+                let array_doc = serde_json::json!({
+                    "$defs": {
+                        "node": {"type": "array", "items": {"$ref": "#/$defs/node"}}
+                    },
+                    "$ref": "#/$defs/node"
+                });
+                let array_compiled = crate::from_json_schema(&array_doc)
+                    .unwrap()
+                    .compile()
+                    .unwrap();
+                array_compiled
+                    .validate_lua(&lua_nested_arrays(99))
+                    .unwrap();
+                assert_eq!(
+                    array_compiled
+                        .validate_lua(&lua_nested_arrays(100))
+                        .unwrap_err()
+                        .code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+
+                let anyof_open =
+                    crate::from_json_schema(&lua_recursive_node_doc("anyof_open", 3, 2))
+                        .unwrap()
+                        .compile()
+                        .unwrap();
+                for depth in [32, 33, 34, 64] {
+                    anyof_open
+                        .validate_lua(&lua_nested_node_table(depth))
+                        .unwrap();
+                }
+                let too_deep = lua_nested_node_table(100);
+                assert_eq!(
+                    anyof_open.validate_lua(&too_deep).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED,
+                    "Lua anyOf must propagate a variant resource error instead of accepting the open alternative"
+                );
+
+                let oneof_open =
+                    crate::from_json_schema(&lua_recursive_node_doc("oneof_open", 3, 2))
+                        .unwrap()
+                        .compile()
+                        .unwrap();
+                for depth in [32, 33, 34, 64] {
+                    let lua = lua_nested_node_table(depth);
+                    let err = oneof_open.validate_lua(&lua).unwrap_err();
+                    assert_eq!(
+                        err.code,
+                        ErrorCode::ONE_OF_AMBIGUOUS,
+                        "Lua oneOf open alternative must remain ambiguous at depth {depth}"
+                    );
+                }
+                let too_deep = lua_nested_node_table(100);
+                assert_eq!(
+                    oneof_open.validate_lua(&too_deep).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+
+                let chain_anyof = serde_json::json!({
+                    "$defs": lua_long_chain_defs(1200),
+                    "anyOf": [{"$ref": "#/$defs/d0"}, {"type": "string"}]
+                });
+                let chain_anyof = crate::from_json_schema(&chain_anyof)
+                    .unwrap()
+                    .compile()
+                    .unwrap();
+                assert_eq!(
+                    chain_anyof.validate_lua(&bytes(b"x")).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+
+                let chain_oneof = serde_json::json!({
+                    "$defs": lua_long_chain_defs(1200),
+                    "oneOf": [{"$ref": "#/$defs/d0"}, {"type": "string"}]
+                });
+                let chain_oneof = crate::from_json_schema(&chain_oneof)
+                    .unwrap()
+                    .compile()
+                    .unwrap();
+                assert_eq!(
+                    chain_oneof.validate_lua(&bytes(b"x")).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+            })
+            .expect("spawn 2 MiB Lua deep-test thread")
+            .join()
+            .expect("2 MiB Lua deep-test thread panicked");
     }
 }

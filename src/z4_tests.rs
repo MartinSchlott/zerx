@@ -3519,14 +3519,14 @@ fn document_deep_boundaries_on_small_stack() {
                 err_code(deep_schema_array(400).compile()),
                 ErrorCode::COMPILE_INVALID
             );
-            // Runtime schema/ref frames through progressing recursion: each
-            // `next` adds one Ref and one Object frame, so 49 links reach
-            // depth 99 and 50 links cross the 100-frame bound.
+            // Runtime containers count against the public nesting bound;
+            // same-value ref steps do not. An empty object plus 99 `next`
+            // wrappers is 100 containers and passes; one more refuses.
             let node = Schema::from(object([("next", reference("node").optional())]));
             let recursive = reference("node").with_definitions([("node", node)]);
             let compiled = recursive.compile().unwrap();
             let mut value = obj(vec![]);
-            for _ in 0..49 {
+            for _ in 0..99 {
                 value = obj(vec![("next", value)]);
             }
             assert!(compiled.check(&value).is_ok());
@@ -4553,7 +4553,7 @@ fn document_cycle_matrix_import_then_compile() {
     assert!(compiled.check(&obj(vec![])).is_ok());
     assert!(compiled.check(&obj(vec![("next", obj(vec![]))])).is_ok());
     let mut deep = obj(vec![]);
-    for _ in 0..50 {
+    for _ in 0..100 {
         deep = obj(vec![("next", deep)]);
     }
     assert_eq!(
@@ -4958,13 +4958,18 @@ fn depth_boundaries_payloads_and_no_shared_context_poisoning() {
             let recursive = reference("node").with_definitions([("node", node)]);
             let compiled = compile(recursive);
             let mut value = obj(vec![]);
-            for _ in 0..60 {
+            for _ in 0..100 {
                 value = obj(vec![("next", value)]);
             }
             assert_eq!(
                 compiled.check(&value).unwrap_err().code,
                 ErrorCode::PARSE_DEPTH_EXCEEDED
             );
+            let mut at_bound = obj(vec![]);
+            for _ in 0..99 {
+                at_bound = obj(vec![("next", at_bound)]);
+            }
+            assert!(compiled.check(&at_bound).is_ok());
             assert!(compiled.check(&obj(vec![])).is_ok());
             assert!(compiled.check(&obj(vec![("next", obj(vec![]))])).is_ok());
             assert_eq!(
@@ -6659,6 +6664,590 @@ fn annotated_plain_any_positions_preserve_annotations_and_fixpoint() {
         _ => panic!("annotated Any rest must remain open for navigation dominance"),
     }
     assert!(matches!(json_rest.at_key("0").unwrap(), Position::Open(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Z4 commissioned validation fixes: separate container and same-value bounds
+// ---------------------------------------------------------------------------
+
+fn z4_recursive_node_doc(root: &str, aliases: usize, anyof_extra: usize) -> serde_json::Value {
+    let mut defs = serde_json::Map::new();
+    for i in 0..aliases {
+        let target = if i == 0 {
+            "#/$defs/node".to_string()
+        } else {
+            format!("#/$defs/alias{}", i - 1)
+        };
+        defs.insert(format!("alias{i}"), serde_json::json!({"$ref": target}));
+    }
+    let mut child = if aliases == 0 {
+        serde_json::json!({"$ref": "#/$defs/node"})
+    } else {
+        serde_json::json!({"$ref": format!("#/$defs/alias{}", aliases - 1)})
+    };
+    for _ in 0..anyof_extra {
+        child = serde_json::json!({"anyOf": [child]});
+    }
+    let child = serde_json::json!({"anyOf": [child]});
+    defs.insert(
+        "node".to_string(),
+        serde_json::json!({"type": "object", "properties": {"c": child}}),
+    );
+    match root {
+        "ref" => serde_json::json!({"$ref": "#/$defs/node", "$defs": defs}),
+        "anyof_open" => serde_json::json!({
+            "anyOf": [
+                {"$ref": "#/$defs/node"},
+                {"type": "object", "additionalProperties": true}
+            ],
+            "$defs": defs
+        }),
+        "oneof_open" => serde_json::json!({
+            "oneOf": [
+                {"$ref": "#/$defs/node"},
+                {"type": "object", "additionalProperties": true}
+            ],
+            "$defs": defs
+        }),
+        other => panic!("unknown recursive node root {other}"),
+    }
+}
+
+fn z4_nested_node_value(depth: usize) -> ZerxValue {
+    let mut value = obj(vec![]);
+    for _ in 0..depth {
+        value = obj(vec![("c", value)]);
+    }
+    value
+}
+
+fn z4_long_chain_defs(length: usize) -> serde_json::Map<String, serde_json::Value> {
+    let mut defs = serde_json::Map::new();
+    for i in 0..length {
+        let node = if i + 1 == length {
+            serde_json::json!({"type": "string"})
+        } else {
+            serde_json::json!({"$ref": format!("#/$defs/d{}", i + 1)})
+        };
+        defs.insert(format!("d{i}"), node);
+    }
+    defs
+}
+
+#[test]
+fn commissioned_recursive_node_accepts_64_and_oneof_open_alternative_refuses() {
+    let plain: CompiledSchema = from_json_schema(&z4_recursive_node_doc("ref", 3, 2))
+        .unwrap()
+        .compile()
+        .unwrap();
+    for depth in [32, 33, 34, 64, 99] {
+        let value = z4_nested_node_value(depth);
+        plain.check(&value).unwrap();
+        let parsed = plain.parse(value.clone()).unwrap();
+        assert!(
+            parsed.is_identical(&value),
+            "recursive node depth {depth} roundtrip"
+        );
+    }
+    let too_deep = z4_nested_node_value(100);
+    assert_eq!(
+        plain.check(&too_deep).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+    assert_eq!(
+        plain.parse(too_deep).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+
+    let anyof_open: CompiledSchema = from_json_schema(&z4_recursive_node_doc("anyof_open", 3, 2))
+        .unwrap()
+        .compile()
+        .unwrap();
+    for depth in [32, 33, 34, 64] {
+        let value = z4_nested_node_value(depth);
+        anyof_open.check(&value).unwrap();
+        anyof_open.parse(value).unwrap();
+    }
+    let too_deep = z4_nested_node_value(100);
+    assert_eq!(
+        anyof_open.check(&too_deep).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED,
+        "anyOf must propagate branch resource exhaustion instead of trying the accepting alternative"
+    );
+    assert_eq!(
+        anyof_open.parse(too_deep).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+
+    let oneof_open: CompiledSchema = from_json_schema(&z4_recursive_node_doc("oneof_open", 3, 2))
+        .unwrap()
+        .compile()
+        .unwrap();
+    for depth in [32, 33, 34, 64] {
+        let value = z4_nested_node_value(depth);
+        assert_eq!(
+            oneof_open.check(&value).unwrap_err().code,
+            ErrorCode::ONE_OF_AMBIGUOUS,
+            "open-object alternative must remain ambiguous at depth {depth}"
+        );
+        assert_eq!(
+            oneof_open.parse(value).unwrap_err().code,
+            ErrorCode::ONE_OF_AMBIGUOUS
+        );
+    }
+    let too_deep = z4_nested_node_value(100);
+    assert_eq!(
+        oneof_open.check(&too_deep).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+    assert_eq!(
+        oneof_open.parse(too_deep).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+}
+
+#[test]
+fn resource_exhaustion_is_fatal_for_union_compile_default_and_view_checks() {
+    let defs = z4_long_chain_defs(1200);
+    let accepting_anyof = serde_json::json!({
+        "$defs": defs,
+        "anyOf": [{"$ref": "#/$defs/d0"}, {"type": "string"}]
+    });
+    let accepting_anyof: CompiledSchema = from_json_schema(&accepting_anyof)
+        .unwrap()
+        .compile()
+        .unwrap();
+    let string = ZerxValue::String("x".to_string());
+    assert_eq!(
+        accepting_anyof.check(&string).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+    assert_eq!(
+        accepting_anyof.parse(string.clone()).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+
+    let accepting_oneof = serde_json::json!({
+        "$defs": defs,
+        "oneOf": [{"$ref": "#/$defs/d0"}, {"type": "string"}]
+    });
+    let accepting_oneof: CompiledSchema = from_json_schema(&accepting_oneof)
+        .unwrap()
+        .compile()
+        .unwrap();
+    assert_eq!(
+        accepting_oneof.check(&string).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+    assert_eq!(
+        accepting_oneof.parse(string.clone()).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+
+    let defaulted = serde_json::json!({
+        "$defs": defs,
+        "default": "x",
+        "anyOf": [{"$ref": "#/$defs/d0"}, {"type": "string"}]
+    });
+    let err = from_json_schema(&defaulted).unwrap().compile().unwrap_err();
+    assert_eq!(
+        err.code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED,
+        "compile default validation must keep the resource error fatal: {err:?}"
+    );
+
+    let view_doc = serde_json::json!({
+        "$defs": defs,
+        "anyOf": [
+            {"type": "object", "properties": {"x": {"$ref": "#/$defs/d0"}}},
+            {"type": "object", "properties": {"x": {"type": "string"}}}
+        ]
+    });
+    let view_compiled: CompiledSchema = from_json_schema(&view_doc).unwrap().compile().unwrap();
+    let Position::Described(view) = view_compiled.at_key("x").unwrap() else {
+        panic!("union object properties must produce a described multi-entry view");
+    };
+    assert_eq!(
+        view.check(&string).unwrap_err().code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED,
+        "multi-entry SchemaView must propagate resource exhaustion from an earlier entry"
+    );
+}
+
+#[test]
+fn container_boundaries_and_long_chain_stay_inside_2mb_debug_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let array_doc = serde_json::json!({
+                "$defs": {
+                    "node": {"type": "array", "items": {"$ref": "#/$defs/node"}}
+                },
+                "$ref": "#/$defs/node"
+            });
+            let array_schema: CompiledSchema =
+                from_json_schema(&array_doc).unwrap().compile().unwrap();
+            fn nested_arrays(wrappers: usize) -> ZerxValue {
+                let mut value = ZerxValue::Array(Vec::new());
+                for _ in 0..wrappers {
+                    value = ZerxValue::Array(vec![value]);
+                }
+                value
+            }
+            let at_bound = nested_arrays(99);
+            array_schema.check(&at_bound).unwrap();
+            array_schema.parse(at_bound.clone()).unwrap();
+            let over = nested_arrays(100);
+            assert_eq!(
+                array_schema.check(&over).unwrap_err().code,
+                ErrorCode::PARSE_DEPTH_EXCEEDED
+            );
+            assert_eq!(
+                array_schema.parse(over).unwrap_err().code,
+                ErrorCode::PARSE_DEPTH_EXCEEDED
+            );
+
+            let node_schema: CompiledSchema = from_json_schema(&z4_recursive_node_doc("ref", 3, 2))
+                .unwrap()
+                .compile()
+                .unwrap();
+            for depth in [32, 33, 34, 64] {
+                let value = z4_nested_node_value(depth);
+                node_schema.check(&value).unwrap();
+                node_schema.parse(value).unwrap();
+            }
+            let too_deep = z4_nested_node_value(100);
+            assert_eq!(
+                node_schema.check(&too_deep).unwrap_err().code,
+                ErrorCode::PARSE_DEPTH_EXCEEDED
+            );
+            assert_eq!(
+                node_schema.parse(too_deep).unwrap_err().code,
+                ErrorCode::PARSE_DEPTH_EXCEEDED
+            );
+
+            let chain = serde_json::json!({
+                "$defs": z4_long_chain_defs(1200),
+                "oneOf": [{"$ref": "#/$defs/d0"}, {"type": "string"}]
+            });
+            let chain_schema: CompiledSchema = from_json_schema(&chain).unwrap().compile().unwrap();
+            let string = ZerxValue::String("x".to_string());
+            assert_eq!(
+                chain_schema.check(&string).unwrap_err().code,
+                ErrorCode::PARSE_DEPTH_EXCEEDED
+            );
+            assert_eq!(
+                chain_schema.parse(string).unwrap_err().code,
+                ErrorCode::PARSE_DEPTH_EXCEEDED
+            );
+        })
+        .expect("spawn 2 MiB debug-stack thread")
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn arrays_absent_items_prefix_closure_builder_roundtrip_and_navigation() {
+    let imported = |doc: serde_json::Value| -> CompiledSchema {
+        from_json_schema(&doc).unwrap().compile().unwrap()
+    };
+    let strings = || serde_json::json!({"type": "string"});
+    let numbers = || serde_json::json!({"type": "number"});
+    let arr = |v: Vec<ZerxValue>| ZerxValue::Array(v);
+    let string_value = |s: &str| ZerxValue::String(s.to_string());
+
+    // Absent items/prefixItems: bare array is open.
+    let bare = imported(serde_json::json!({"type": "array"}));
+    assert!(bare
+        .check(&arr(vec![ZerxValue::I64(1), string_value("x")]))
+        .is_ok());
+    assert!(matches!(bare.at_key("0").unwrap(), Position::Open(_)));
+
+    // Absent items with an explicit nonempty prefix is closed.
+    let prefix_closed = imported(serde_json::json!({
+        "type": "array",
+        "prefixItems": [strings()]
+    }));
+    prefix_closed.check(&arr(vec![string_value("a")])).unwrap();
+    assert_eq!(
+        prefix_closed
+            .check(&arr(vec![string_value("a"), ZerxValue::I64(1)]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_TOO_LONG
+    );
+    assert_eq!(
+        prefix_closed
+            .check(&arr(vec![ZerxValue::I64(1)]))
+            .unwrap_err()
+            .code,
+        ErrorCode::TYPE_MISMATCH
+    );
+    match prefix_closed.at_key("0").unwrap() {
+        Position::Described(view) => {
+            assert!(view.possible_types().unwrap().contains(ValueType::String))
+        }
+        other => panic!("expected string prefix view, got {other:?}"),
+    }
+    assert!(matches!(
+        prefix_closed.at_key("1").unwrap(),
+        Position::Excluded
+    ));
+
+    // An explicitly empty prefix is still an explicit prefix: closed.
+    let empty_prefix_closed = imported(serde_json::json!({
+        "type": "array",
+        "prefixItems": []
+    }));
+    empty_prefix_closed.check(&arr(vec![])).unwrap();
+    assert_eq!(
+        empty_prefix_closed
+            .check(&arr(vec![ZerxValue::I64(1)]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_TOO_LONG
+    );
+    assert!(matches!(
+        empty_prefix_closed.at_key("0").unwrap(),
+        Position::Excluded
+    ));
+
+    // Explicit items:false is closed; items:true is open.
+    let items_false = imported(serde_json::json!({"type": "array", "items": false}));
+    items_false.check(&arr(vec![])).unwrap();
+    assert_eq!(
+        items_false
+            .check(&arr(vec![ZerxValue::I64(1)]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_TOO_LONG
+    );
+    assert!(matches!(
+        items_false.at_key("0").unwrap(),
+        Position::Excluded
+    ));
+
+    let items_true = imported(serde_json::json!({"type": "array", "items": true}));
+    items_true
+        .check(&arr(vec![ZerxValue::I64(1), string_value("x")]))
+        .unwrap();
+    assert!(matches!(items_true.at_key("0").unwrap(), Position::Open(_)));
+
+    // Explicit schema items types every rest element.
+    let typed_rest = imported(serde_json::json!({
+        "type": "array",
+        "items": numbers()
+    }));
+    typed_rest
+        .check(&arr(vec![ZerxValue::I64(1), ZerxValue::F64(2.5)]))
+        .unwrap();
+    let err = typed_rest.check(&arr(vec![string_value("x")])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
+    assert_eq!(err.path, vec!["0".to_string()]);
+    match typed_rest.at_key("0").unwrap() {
+        Position::Described(view) => {
+            let types = view.possible_types().unwrap();
+            assert!(types.contains(ValueType::Integer));
+            assert!(types.contains(ValueType::Float));
+            assert!(!types.contains(ValueType::String));
+        }
+        other => panic!("expected numeric rest view, got {other:?}"),
+    }
+
+    // Prefix combined with explicit rest choices.
+    let prefix_open = imported(serde_json::json!({
+        "type": "array",
+        "prefixItems": [strings()],
+        "items": true
+    }));
+    prefix_open
+        .check(&arr(vec![
+            string_value("a"),
+            ZerxValue::I64(1),
+            string_value("z"),
+        ]))
+        .unwrap();
+    match prefix_open.at_key("0").unwrap() {
+        Position::Described(view) => {
+            assert!(view.possible_types().unwrap().contains(ValueType::String))
+        }
+        other => panic!("expected string prefix view, got {other:?}"),
+    }
+    assert!(matches!(
+        prefix_open.at_key("1").unwrap(),
+        Position::Open(_)
+    ));
+    let prefix_typed = imported(serde_json::json!({
+        "type": "array",
+        "prefixItems": [strings()],
+        "items": numbers()
+    }));
+    prefix_typed
+        .check(&arr(vec![string_value("a"), ZerxValue::I64(2)]))
+        .unwrap();
+    let err = prefix_typed
+        .check(&arr(vec![string_value("a"), string_value("b")]))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
+    assert_eq!(err.path, vec!["1".to_string()]);
+
+    // uniqueItems applies to closed prefix arrays, open arrays and typed rest.
+    let unique_closed = imported(serde_json::json!({
+        "type": "array",
+        "prefixItems": [strings(), strings()],
+        "uniqueItems": true
+    }));
+    unique_closed
+        .check(&arr(vec![string_value("a"), string_value("b")]))
+        .unwrap();
+    assert_eq!(
+        unique_closed
+            .check(&arr(vec![string_value("a"), string_value("a")]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_NOT_UNIQUE
+    );
+    assert_eq!(
+        unique_closed
+            .check(&arr(vec![
+                string_value("a"),
+                string_value("b"),
+                string_value("c")
+            ]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_TOO_LONG
+    );
+    let unique_open = imported(serde_json::json!({
+        "type": "array",
+        "items": true,
+        "uniqueItems": true
+    }));
+    assert_eq!(
+        unique_open
+            .check(&arr(vec![ZerxValue::I64(1), ZerxValue::I64(1)]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_NOT_UNIQUE
+    );
+    assert!(unique_open
+        .check(&arr(vec![ZerxValue::I64(1), ZerxValue::F64(1.0)]))
+        .is_ok());
+
+    // Restricted vocabulary: absent items with explicit prefix remains closed
+    // while the allowed domain stays array/string.
+    let vocab = Vocabulary::standard()
+        .restrict_types(["array", "string"])
+        .unwrap();
+    let restricted = from_json_schema_with(
+        &serde_json::json!({
+            "type": "array",
+            "prefixItems": [strings()]
+        }),
+        &ImportOptions {
+            strip_unknown: false,
+            vocabulary: vocab,
+        },
+    )
+    .unwrap()
+    .compile()
+    .unwrap();
+    restricted.check(&arr(vec![string_value("a")])).unwrap();
+    assert_eq!(
+        restricted
+            .check(&arr(vec![string_value("a"), string_value("b")]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_TOO_LONG
+    );
+
+    // Builder rest choices and import/export fixpoints.
+    let builder_cases: Vec<CompiledSchema> = vec![
+        compile(Schema::from(crate::array(crate::string()).closed_items())),
+        compile(Schema::from(
+            crate::array(crate::string())
+                .prefix_items([crate::string().into()])
+                .closed_items(),
+        )),
+        compile(Schema::from(
+            crate::array(crate::string())
+                .prefix_items(Vec::<Schema>::new())
+                .closed_items(),
+        )),
+        compile(Schema::from(
+            crate::array(crate::string())
+                .prefix_items([crate::string().into()])
+                .open_items(),
+        )),
+        compile(Schema::from(
+            crate::array(crate::number()).prefix_items([crate::string().into()]),
+        )),
+    ];
+    for (idx, case) in builder_cases.iter().enumerate() {
+        let native = case.to_value_schema().unwrap();
+        let reimported = from_value_schema(&native).unwrap().compile().unwrap();
+        let reexported = reimported.to_value_schema().unwrap();
+        assert!(
+            native.is_identical(&reexported),
+            "array builder case {idx} export/import fixpoint"
+        );
+    }
+    let closed_builder = &builder_cases[0];
+    closed_builder.check(&arr(vec![])).unwrap();
+    assert_eq!(
+        closed_builder
+            .check(&arr(vec![string_value("x")]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_TOO_LONG
+    );
+    let prefix_closed_builder = &builder_cases[1];
+    prefix_closed_builder
+        .check(&arr(vec![string_value("x")]))
+        .unwrap();
+    assert_eq!(
+        prefix_closed_builder
+            .check(&arr(vec![string_value("x"), string_value("y")]))
+            .unwrap_err()
+            .code,
+        ErrorCode::ARRAY_TOO_LONG
+    );
+    let prefix_open_builder = &builder_cases[3];
+    prefix_open_builder
+        .check(&arr(vec![string_value("x"), ZerxValue::I64(2)]))
+        .unwrap();
+    let typed_prefix_builder = &builder_cases[4];
+    typed_prefix_builder
+        .check(&arr(vec![string_value("x"), ZerxValue::I64(2)]))
+        .unwrap();
+    assert_eq!(
+        typed_prefix_builder
+            .check(&arr(vec![ZerxValue::I64(1)]))
+            .unwrap_err()
+            .code,
+        ErrorCode::TYPE_MISMATCH
+    );
+
+    // All imported forms also roundtrip through document export/import.
+    for doc in [
+        serde_json::json!({"type": "array"}),
+        serde_json::json!({"type": "array", "prefixItems": [strings()]}),
+        serde_json::json!({"type": "array", "prefixItems": []}),
+        serde_json::json!({"type": "array", "items": false}),
+        serde_json::json!({"type": "array", "items": true}),
+        serde_json::json!({"type": "array", "items": numbers()}),
+        serde_json::json!({"type": "array", "prefixItems": [strings()], "items": true}),
+        serde_json::json!({"type": "array", "prefixItems": [strings()], "items": numbers()}),
+    ] {
+        let compiled = imported(doc);
+        let native = compiled.to_value_schema().unwrap();
+        let reimported = from_value_schema(&native).unwrap().compile().unwrap();
+        let reexported = reimported.to_value_schema().unwrap();
+        assert!(
+            native.is_identical(&reexported),
+            "array document export/import fixpoint: {native:?}"
+        );
+    }
 }
 
 #[test]

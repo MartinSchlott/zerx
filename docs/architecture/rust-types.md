@@ -50,6 +50,7 @@ None.
 - Distinct origins claiming the same emitted name MUST fail with both origins and that name, even for equal schema bodies.
 - Reference emission MUST escape JSON Pointer tokens exactly once.
 - Structural description MUST enforce the shared depth bound.
+- String-keyed map descriptions MUST use object type and schema-valued additionalProperties, omitting the record format marker and empty properties.
 
 ### Conversion and correspondence
 

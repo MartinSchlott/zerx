@@ -492,8 +492,6 @@ pub fn fixed_array_schema(items: Vec<ZerxValue>) -> ZerxValue {
 pub fn map_schema(value: ZerxValue) -> ZerxValue {
     let mut map = Map::new();
     map.insert("type", ZerxValue::String("object".into()));
-    map.insert("format", ZerxValue::String("record".into()));
-    map.insert("properties", ZerxValue::Object(Map::new()));
     map.insert("additionalProperties", value);
     ZerxValue::Object(map)
 }

@@ -2501,11 +2501,17 @@ fn import_type_step(
 
 fn array_rest_from_items(
     obj: &Map,
+    has_prefix: bool,
     ctx: &ImportContext,
     path: &[String],
 ) -> Result<ArrayRest, ZerxError> {
     match obj.get("items") {
-        None | Some(ZerxValue::Bool(false)) => Ok(ArrayRest::Closed),
+        // A bare array without `items` is open; the compiled vocabulary still
+        // domain-restricts each element. An explicitly present prefix keeps
+        // the absent-items closure, including an empty prefix array.
+        None if has_prefix => Ok(ArrayRest::Closed),
+        None => Ok(ArrayRest::Open),
+        Some(ZerxValue::Bool(false)) => Ok(ArrayRest::Closed),
         Some(ZerxValue::Bool(true)) => Ok(ArrayRest::Open),
         Some(schema) => Ok(ArrayRest::Schema(Box::new(import_child(
             schema, ctx, path, "items", None,
@@ -2566,7 +2572,7 @@ fn import_array_type(
 ) -> Result<(), ZerxError> {
     let prefix = obj.get("prefixItems").and_then(ZerxValue::as_array);
     let (min, max, unique) = apply_array_constraints(obj, path, consumed)?;
-    let rest = array_rest_from_items(obj, ctx, path)?;
+    let rest = array_rest_from_items(obj, prefix.is_some(), ctx, path)?;
     if obj.get("items").is_some() {
         consumed.insert("items".to_owned());
     }

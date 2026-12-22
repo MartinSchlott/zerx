@@ -42,9 +42,10 @@
 - A `Bytes` value under a string-family schema (`string`, `enumerate`, `uri`, `url`, `literal(<String>)`) MUST be decoded as UTF-8 to produce `ZerxValue::String`; non-UTF-8 bytes MUST produce `ZerxValue::Bytes`, which the parse pass rejects with that schema's own error (`TYPE_MISMATCH`, or `INVALID_LITERAL` under `literal`), with no Lua-specific error code.
 - A `Bytes` value under `buffer` MUST be kept raw as `ZerxValue::Bytes` without any decode attempt.
 - Under a free conversion (`any`, `json`, `jsonschema`, an unknown passthrough key), a `Bytes` value MUST decode to `ZerxValue::String` when it is valid UTF-8 and stay `ZerxValue::Bytes` otherwise.
-- The transform pass MUST bound its schema steps with the parse pass's limit (`MAX_PARSE_DEPTH = 100`), counting every schema step, and MUST return `PARSE_DEPTH_EXCEEDED` beyond it.
+- The transform pass MUST bound same-value schema steps and execution work independently of table nesting, returning fatal `PARSE_DEPTH_EXCEEDED` on exhaustion.
 - The transform pass MUST refuse a table tree nested more than `MAX_PARSE_DEPTH` tables deep with `PARSE_DEPTH_EXCEEDED`, counting each table on the path once, whether a schema step unpacks it or it is freely converted, and counting it apart from the schema steps, so that `validate_lua` accepts exactly the value nesting `validate` accepts.
-- Freely converted tables MUST NOT add native recursion beyond that of the schema steps above them, because the value-depth and schema-step bounds are counted apart and must not stack into a deeper call chain.
+- Schema-directed and free table traversal MUST remain stack-safe on the supported debug stack.
+- Candidate selection and fallback probes MUST propagate resource exhaustion without treating it as a nonmatching variant.
 - No data-value cycle guard is required; the producer (endymion) guarantees acyclic, finite trees.
 - The transform pass MUST be gate-aware: container gates (unknown-key gate for strict object, length gate for tuple, discriminator gate for discriminated union) MUST be applied before any field/element value is converted, to preserve the error-precedence contract.
 - `LUA_INVALID_KEY` MUST be raised when a hash key that becomes an object key (under `object`, `record` or a free conversion) is not a UTF-8 byte string.

@@ -156,6 +156,56 @@ fn depth_error() -> ZerxError {
     )
 }
 
+// Input/container nesting and same-value schema traversal are separate
+// budgets. The first one is the public MAX_PARSE_DEPTH bound; the latter is an
+// internal guard so a long ref/union chain cannot consume the debug stack or
+// run without bound while staying on one value.
+pub(crate) const MAX_SAME_VALUE_STEPS: usize = 1024;
+pub(crate) const MAX_EXECUTION_WORK: usize = 1_000_000;
+
+pub(crate) fn same_value_limit_error() -> ZerxError {
+    ZerxError::new(
+        ErrorCode::PARSE_DEPTH_EXCEEDED,
+        format!("schema traversal exceeded maximum of {MAX_SAME_VALUE_STEPS} same-value steps"),
+    )
+}
+
+pub(crate) fn work_limit_error() -> ZerxError {
+    ZerxError::new(
+        ErrorCode::PARSE_DEPTH_EXCEEDED,
+        format!("schema execution exceeded maximum work of {MAX_EXECUTION_WORK}"),
+    )
+}
+
+/// Resource exhaustion is fatal and must never be folded into a branch
+/// mismatch by a union, oneOf, default check, SchemaView alternative or Lua
+/// candidate selection.
+pub(crate) fn is_resource_exhaustion(err: &ZerxError) -> bool {
+    err.code == ErrorCode::PARSE_DEPTH_EXCEEDED
+}
+
+fn is_container_value(value: &ZerxValue) -> bool {
+    matches!(value, ZerxValue::Array(_) | ZerxValue::Object(_))
+}
+
+struct ExecutionWork {
+    units: usize,
+}
+
+impl ExecutionWork {
+    fn new() -> Self {
+        Self { units: 0 }
+    }
+
+    fn charge(&mut self) -> Result<(), ZerxError> {
+        if self.units >= MAX_EXECUTION_WORK {
+            return Err(work_limit_error());
+        }
+        self.units += 1;
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Builder collection and vocabulary scan
 // ---------------------------------------------------------------------------
@@ -1336,9 +1386,14 @@ pub(crate) fn compile(schema: &Schema) -> Result<CompiledSchema, ZerxError> {
     let mut default_errors = Vec::new();
     for (id, node) in arena.nodes.iter().enumerate() {
         if let Some(ref default) = node.modifiers.default {
-            if let Err(err) = arena.check_node(id, default, 0) {
+            if let Err(mut err) = arena.check_node(id, default, 0) {
                 let mut path = compiler.paths.get(id).cloned().unwrap_or_default();
                 path.push("default".to_owned());
+                if is_resource_exhaustion(&err) {
+                    path.extend(err.path);
+                    err.path = path;
+                    return Err(err);
+                }
                 path.extend(err.path.clone());
                 let wrapped = ZerxError {
                     path,
@@ -1550,6 +1605,241 @@ fn unknown_property_error(key: &str, value: &ZerxValue) -> ZerxError {
     .received(types::type_tag(value))
 }
 
+enum ParseAdvance {
+    Eval {
+        node_id: NodeId,
+        value: ZerxValue,
+        input_depth: usize,
+    },
+    Done(Result<ZerxValue, ZerxError>),
+}
+
+enum ParseFrame<'s> {
+    AfterRefine {
+        node_id: NodeId,
+    },
+    Union {
+        node_id: NodeId,
+        variants: &'s [NodeId],
+        next_index: usize,
+        value: ZerxValue,
+        errors: Vec<ZerxError>,
+        input_depth: usize,
+        steps: usize,
+    },
+    OneOf {
+        node_id: NodeId,
+        variants: &'s [NodeId],
+        next_index: usize,
+        value: ZerxValue,
+        errors: Vec<ZerxError>,
+        matched: usize,
+        success: Option<ZerxValue>,
+        input_depth: usize,
+        steps: usize,
+    },
+    Record {
+        node_id: NodeId,
+        entries: Vec<(String, ZerxValue)>,
+        next: usize,
+        out: Map,
+        input_depth: usize,
+    },
+    Array {
+        node_id: NodeId,
+        items: Vec<ZerxValue>,
+        next: usize,
+        out: Vec<ZerxValue>,
+        input_depth: usize,
+    },
+    Tuple {
+        node_id: NodeId,
+        items: Vec<ZerxValue>,
+        next: usize,
+        out: Vec<ZerxValue>,
+        input_depth: usize,
+    },
+    Object {
+        node_id: NodeId,
+        entries: Vec<(String, ZerxValue)>,
+        next: usize,
+        out: Map,
+        shape_cursor: usize,
+        input_depth: usize,
+    },
+}
+
+fn advance_parse_container(arena: &Arena, frame: &mut ParseFrame<'_>) -> ParseAdvance {
+    match frame {
+        ParseFrame::Record {
+            node_id,
+            entries,
+            next,
+            out,
+            input_depth,
+        } => {
+            if *next >= entries.len() {
+                let finished = std::mem::replace(out, Map::new());
+                let value = ZerxValue::Object(finished);
+                return ParseAdvance::Done(match run_refinements(&arena.nodes[*node_id], &value) {
+                    Ok(()) => Ok(value),
+                    Err(err) => Err(err),
+                });
+            }
+            let NodeKind::Record(inner) = &arena.nodes[*node_id].kind else {
+                unreachable!("record frame points at record node")
+            };
+            let item = std::mem::replace(&mut entries[*next].1, ZerxValue::Null);
+            ParseAdvance::Eval {
+                node_id: *inner,
+                value: item,
+                input_depth: *input_depth + 1,
+            }
+        }
+        ParseFrame::Array {
+            node_id,
+            items,
+            next,
+            out,
+            input_depth,
+        } => loop {
+            if *next >= items.len() {
+                let finished = std::mem::take(out);
+                let value = ZerxValue::Array(finished);
+                return ParseAdvance::Done(match run_refinements(&arena.nodes[*node_id], &value) {
+                    Ok(()) => Ok(value),
+                    Err(err) => Err(err),
+                });
+            }
+            let idx = *next;
+            let NodeKind::Array(array) = &arena.nodes[*node_id].kind else {
+                unreachable!("array frame points at array node")
+            };
+            let child = if idx < array.prefix.len() {
+                Some(array.prefix[idx])
+            } else {
+                match &array.rest {
+                    CompiledRest::Closed => unreachable!("closed length gated"),
+                    CompiledRest::Open => None,
+                    CompiledRest::Schema(rest) => Some(*rest),
+                }
+            };
+            let item = std::mem::replace(&mut items[idx], ZerxValue::Null);
+            if let Some(child_id) = child {
+                return ParseAdvance::Eval {
+                    node_id: child_id,
+                    value: item,
+                    input_depth: *input_depth + 1,
+                };
+            }
+            if let Err(err) = check_domain_recursive(&item, &arena.vocabulary) {
+                return ParseAdvance::Done(Err(prepend(err, idx.to_string())));
+            }
+            out.push(item);
+            *next += 1;
+        },
+        ParseFrame::Tuple {
+            node_id,
+            items,
+            next,
+            out,
+            input_depth,
+        } => {
+            if *next >= items.len() {
+                let finished = std::mem::take(out);
+                let value = ZerxValue::Array(finished);
+                return ParseAdvance::Done(match run_refinements(&arena.nodes[*node_id], &value) {
+                    Ok(()) => Ok(value),
+                    Err(err) => Err(err),
+                });
+            }
+            let NodeKind::Tuple(schemas) = &arena.nodes[*node_id].kind else {
+                unreachable!("tuple frame points at tuple node")
+            };
+            let idx = *next;
+            let item = std::mem::replace(&mut items[idx], ZerxValue::Null);
+            ParseAdvance::Eval {
+                node_id: schemas[idx],
+                value: item,
+                input_depth: *input_depth + 1,
+            }
+        }
+        ParseFrame::Object {
+            node_id,
+            entries,
+            next,
+            out,
+            shape_cursor,
+            input_depth,
+        } => loop {
+            if *next < entries.len() {
+                let NodeKind::Object(obj) = &arena.nodes[*node_id].kind else {
+                    unreachable!("object frame points at object node")
+                };
+                let key = entries[*next].0.clone();
+                if let Some(&idx) = obj.shape_index.get(key.as_str()) {
+                    let field_id = obj.shape[idx].1;
+                    let item = std::mem::replace(&mut entries[*next].1, ZerxValue::Null);
+                    return ParseAdvance::Eval {
+                        node_id: field_id,
+                        value: item,
+                        input_depth: *input_depth + 1,
+                    };
+                }
+                let item = std::mem::replace(&mut entries[*next].1, ZerxValue::Null);
+                match &obj.extras {
+                    CompiledExtras::Closed => unreachable!("unknown gated"),
+                    CompiledExtras::Open => {
+                        if let Err(err) = check_domain_recursive(&item, &arena.vocabulary) {
+                            return ParseAdvance::Done(Err(prepend(err, key)));
+                        }
+                        out.insert(key, item);
+                        *next += 1;
+                        continue;
+                    }
+                    CompiledExtras::Schema(extra) => {
+                        return ParseAdvance::Eval {
+                            node_id: *extra,
+                            value: item,
+                            input_depth: *input_depth + 1,
+                        };
+                    }
+                }
+            }
+            let NodeKind::Object(obj) = &arena.nodes[*node_id].kind else {
+                unreachable!("object frame points at object node")
+            };
+            while *shape_cursor < obj.shape.len() {
+                let (key, field_id) = &obj.shape[*shape_cursor];
+                if out.get(key).is_some() {
+                    *shape_cursor += 1;
+                    continue;
+                }
+                let field = &arena.nodes[*field_id];
+                if field.modifiers.optional || obj.all_optional {
+                    if let Some(default) = &field.modifiers.default {
+                        return ParseAdvance::Eval {
+                            node_id: *field_id,
+                            value: default.clone(),
+                            input_depth: *input_depth + 1,
+                        };
+                    }
+                    *shape_cursor += 1;
+                } else {
+                    return ParseAdvance::Done(Err(required_error(key)));
+                }
+            }
+            let finished = std::mem::replace(out, Map::new());
+            let value = ZerxValue::Object(finished);
+            return ParseAdvance::Done(match run_refinements(&arena.nodes[*node_id], &value) {
+                Ok(()) => Ok(value),
+                Err(err) => Err(err),
+            });
+        },
+        _ => unreachable!("advance_parse_container called on non-container frame"),
+    }
+}
+
 impl Arena {
     fn kind_type_gate_check(&self, kind: &NodeKind, value: &ZerxValue) -> Result<(), ZerxError> {
         match kind {
@@ -1679,66 +1969,269 @@ impl Arena {
         value: &ZerxValue,
         depth: usize,
     ) -> Result<(), ZerxError> {
-        let depth = depth + 1;
-        if depth > MAX_PARSE_DEPTH {
-            return Err(depth_error());
-        }
-        let node = &self.nodes[node_id];
+        let mut work = ExecutionWork::new();
+        self.check_value(node_id, value, depth, &mut work, 0)
+    }
+
+    /// Run vocabulary, nullable, domain, type, structural, validator and
+    /// format gates in their established order. `Ok(true)` is the nullable-null
+    /// short circuit, which bypasses refinements as before.
+    fn pre_kind_gates(
+        &self,
+        node: &Node,
+        value: &ZerxValue,
+        parsing: bool,
+    ) -> Result<bool, ZerxError> {
         if !self.vocabulary.allows_value_type(value) {
             return Err(domain_error(value, &self.vocabulary));
         }
         if matches!(value, ZerxValue::Null) && node.modifiers.nullable {
-            return Ok(());
+            return Ok(true);
         }
         if matches!(node.kind, NodeKind::Any | NodeKind::Json) {
             check_domain_recursive(value, &self.vocabulary)?;
         }
         self.kind_type_gate_check(&node.kind, value)?;
-        self.check_structural_gates(&node.kind, value, false)?;
+        self.check_structural_gates(&node.kind, value, parsing)?;
         run_validators(&node.validators, value)?;
         if let Some(entry) = &node.format_check {
             run_format_check(entry, value)?;
         }
-        match &node.kind {
-            NodeKind::Any
-            | NodeKind::String
-            | NodeKind::Number { .. }
-            | NodeKind::Boolean
-            | NodeKind::Enum(_)
-            | NodeKind::Null
-            | NodeKind::Literal(_)
-            | NodeKind::Buffer
-            | NodeKind::Uri
-            | NodeKind::Url
-            | NodeKind::Json
-            | NodeKind::JsonSchema => {}
-            NodeKind::Object(obj) => {
-                self.check_object_children(obj, value, depth)?;
-            }
-            NodeKind::Record(inner) => {
-                self.check_record_children(*inner, value, depth)?;
-            }
-            NodeKind::Array(array) => {
-                self.check_array_children(array, value, depth)?;
-            }
-            NodeKind::Tuple(items) => {
-                self.check_tuple_children(items, value, depth)?;
-            }
-            NodeKind::Union(variants) => {
-                self.check_union_children(node, variants, value, depth)?;
-            }
-            NodeKind::OneOf(variants) => {
-                self.check_one_of_children(node, variants, value, depth)?;
-            }
-            NodeKind::DiscriminatedUnion(body) => {
-                let idx = self.check_discriminated_index(body, value)?;
-                self.check_node(body.variants[idx], value, depth)?;
-            }
-            NodeKind::Ref(target) => {
-                self.check_node(*target, value, depth)?;
+        Ok(false)
+    }
+
+    fn check_value<'s>(
+        &'s self,
+        start: NodeId,
+        value: &ZerxValue,
+        input_depth: usize,
+        work: &mut ExecutionWork,
+        start_steps: usize,
+    ) -> Result<(), ZerxError> {
+        enum CheckFrame<'s> {
+            AfterRefine {
+                node_id: NodeId,
+            },
+            Union {
+                node_id: NodeId,
+                variants: &'s [NodeId],
+                next_index: usize,
+                errors: Vec<ZerxError>,
+                steps: usize,
+            },
+            OneOf {
+                node_id: NodeId,
+                variants: &'s [NodeId],
+                next_index: usize,
+                errors: Vec<ZerxError>,
+                matched: usize,
+                steps: usize,
+            },
+        }
+
+        let mut frames: Vec<CheckFrame<'s>> = Vec::new();
+        let mut next: Option<(NodeId, usize)> = Some((start, start_steps));
+        let mut result: Option<Result<(), ZerxError>> = None;
+        loop {
+            if let Some((node_id, steps)) = next.take() {
+                if steps > MAX_SAME_VALUE_STEPS {
+                    result = Some(Err(same_value_limit_error()));
+                    continue;
+                }
+                if is_container_value(value) && input_depth >= MAX_PARSE_DEPTH {
+                    result = Some(Err(depth_error()));
+                    continue;
+                }
+                if let Err(err) = work.charge() {
+                    result = Some(Err(err));
+                    continue;
+                }
+                let node = &self.nodes[node_id];
+                match self.pre_kind_gates(node, value, false) {
+                    Ok(true) => {
+                        result = Some(Ok(()));
+                        continue;
+                    }
+                    Err(err) => {
+                        result = Some(Err(err));
+                        continue;
+                    }
+                    Ok(false) => {}
+                }
+                match &node.kind {
+                    NodeKind::Any
+                    | NodeKind::String
+                    | NodeKind::Number { .. }
+                    | NodeKind::Boolean
+                    | NodeKind::Enum(_)
+                    | NodeKind::Null
+                    | NodeKind::Literal(_)
+                    | NodeKind::Buffer
+                    | NodeKind::Uri
+                    | NodeKind::Url
+                    | NodeKind::Json
+                    | NodeKind::JsonSchema => {
+                        result = Some(run_refinements(node, value));
+                    }
+                    NodeKind::Object(obj) => {
+                        result = Some(
+                            self.check_object_children(obj, value, input_depth, work)
+                                .and_then(|_| run_refinements(node, value)),
+                        );
+                    }
+                    NodeKind::Record(inner) => {
+                        result = Some(
+                            self.check_record_children(*inner, value, input_depth, work)
+                                .and_then(|_| run_refinements(node, value)),
+                        );
+                    }
+                    NodeKind::Array(array) => {
+                        result = Some(
+                            self.check_array_children(array, value, input_depth, work)
+                                .and_then(|_| run_refinements(node, value)),
+                        );
+                    }
+                    NodeKind::Tuple(items) => {
+                        result = Some(
+                            self.check_tuple_children(items, value, input_depth, work)
+                                .and_then(|_| run_refinements(node, value)),
+                        );
+                    }
+                    NodeKind::Union(variants) => {
+                        let variant_steps = steps + 1;
+                        if variants.is_empty() {
+                            result = Some(Err(ZerxError::union(Vec::new(), Vec::new())));
+                        } else {
+                            frames.push(CheckFrame::Union {
+                                node_id,
+                                variants,
+                                next_index: 1,
+                                errors: Vec::new(),
+                                steps: variant_steps,
+                            });
+                            next = Some((variants[0], variant_steps));
+                        }
+                    }
+                    NodeKind::OneOf(variants) => {
+                        let variant_steps = steps + 1;
+                        if variants.is_empty() {
+                            result = Some(Err(ZerxError::union(Vec::new(), Vec::new())));
+                        } else {
+                            frames.push(CheckFrame::OneOf {
+                                node_id,
+                                variants,
+                                next_index: 1,
+                                errors: Vec::new(),
+                                matched: 0,
+                                steps: variant_steps,
+                            });
+                            next = Some((variants[0], variant_steps));
+                        }
+                    }
+                    NodeKind::DiscriminatedUnion(body) => {
+                        match self.check_discriminated_index(body, value) {
+                            Ok(idx) => {
+                                frames.push(CheckFrame::AfterRefine { node_id });
+                                next = Some((body.variants[idx], steps + 1));
+                            }
+                            Err(err) => result = Some(Err(err)),
+                        }
+                    }
+                    NodeKind::Ref(target) => {
+                        frames.push(CheckFrame::AfterRefine { node_id });
+                        next = Some((*target, steps + 1));
+                    }
+                }
+            } else {
+                let outcome = result.take().expect("check result to deliver");
+                match frames.pop() {
+                    None => return outcome,
+                    Some(CheckFrame::AfterRefine { node_id }) => {
+                        result = Some(match outcome {
+                            Ok(()) => run_refinements(&self.nodes[node_id], value),
+                            Err(err) => Err(err),
+                        });
+                    }
+                    Some(CheckFrame::Union {
+                        node_id,
+                        variants,
+                        next_index,
+                        mut errors,
+                        steps,
+                    }) => match outcome {
+                        Ok(()) => {
+                            result = Some(run_refinements(&self.nodes[node_id], value));
+                        }
+                        Err(err) => {
+                            if is_resource_exhaustion(&err) {
+                                return Err(err);
+                            }
+                            errors.push(err);
+                            if next_index < variants.len() {
+                                frames.push(CheckFrame::Union {
+                                    node_id,
+                                    variants,
+                                    next_index: next_index + 1,
+                                    errors,
+                                    steps,
+                                });
+                                next = Some((variants[next_index], steps));
+                            } else {
+                                result = Some(Err(ZerxError::union(Vec::new(), errors)));
+                            }
+                        }
+                    },
+                    Some(CheckFrame::OneOf {
+                        node_id,
+                        variants,
+                        next_index,
+                        mut errors,
+                        matched,
+                        steps,
+                    }) => match outcome {
+                        Ok(()) => {
+                            let matched = matched + 1;
+                            if matched == 2 {
+                                result = Some(Err(types::one_of_ambiguous_error(2)));
+                            } else if next_index < variants.len() {
+                                frames.push(CheckFrame::OneOf {
+                                    node_id,
+                                    variants,
+                                    next_index: next_index + 1,
+                                    errors,
+                                    matched,
+                                    steps,
+                                });
+                                next = Some((variants[next_index], steps));
+                            } else {
+                                result = Some(run_refinements(&self.nodes[node_id], value));
+                            }
+                        }
+                        Err(err) => {
+                            if is_resource_exhaustion(&err) {
+                                return Err(err);
+                            }
+                            errors.push(err);
+                            if next_index < variants.len() {
+                                frames.push(CheckFrame::OneOf {
+                                    node_id,
+                                    variants,
+                                    next_index: next_index + 1,
+                                    errors,
+                                    matched,
+                                    steps,
+                                });
+                                next = Some((variants[next_index], steps));
+                            } else if matched == 1 {
+                                result = Some(run_refinements(&self.nodes[node_id], value));
+                            } else {
+                                result = Some(Err(ZerxError::union(Vec::new(), errors)));
+                            }
+                        }
+                    },
+                }
             }
         }
-        run_refinements(node, value)
     }
 
     fn check_structural_gates(
@@ -1774,13 +2267,15 @@ impl Arena {
         &self,
         obj: &CompiledObject,
         value: &ZerxValue,
-        depth: usize,
+        input_depth: usize,
+        work: &mut ExecutionWork,
     ) -> Result<(), ZerxError> {
         let map = value.as_object().expect("checked object");
+        let child_depth = input_depth + 1;
         for (key, item) in map.iter() {
             if let Some(&idx) = obj.shape_index.get(key) {
                 let field_id = obj.shape[idx].1;
-                self.check_node(field_id, item, depth)
+                self.check_value(field_id, item, child_depth, work, 0)
                     .map_err(|e| prepend(e, key.to_owned()))?;
             } else {
                 match &obj.extras {
@@ -1790,7 +2285,7 @@ impl Arena {
                             .map_err(|e| prepend(e, key.to_owned()))?;
                     }
                     CompiledExtras::Schema(extra) => {
-                        self.check_node(*extra, item, depth)
+                        self.check_value(*extra, item, child_depth, work, 0)
                             .map_err(|e| prepend(e, key.to_owned()))?;
                     }
                 }
@@ -1809,11 +2304,13 @@ impl Arena {
         &self,
         inner: NodeId,
         value: &ZerxValue,
-        depth: usize,
+        input_depth: usize,
+        work: &mut ExecutionWork,
     ) -> Result<(), ZerxError> {
         let map = value.as_object().expect("checked object");
+        let child_depth = input_depth + 1;
         for (key, item) in map.iter() {
-            self.check_node(inner, item, depth)
+            self.check_value(inner, item, child_depth, work, 0)
                 .map_err(|e| prepend(e, key.to_owned()))?;
         }
         Ok(())
@@ -1823,12 +2320,14 @@ impl Arena {
         &self,
         array: &CompiledArray,
         value: &ZerxValue,
-        depth: usize,
+        input_depth: usize,
+        work: &mut ExecutionWork,
     ) -> Result<(), ZerxError> {
         let items = value.as_array().expect("checked array");
+        let child_depth = input_depth + 1;
         for (idx, item) in items.iter().enumerate() {
             if idx < array.prefix.len() {
-                self.check_node(array.prefix[idx], item, depth)
+                self.check_value(array.prefix[idx], item, child_depth, work, 0)
                     .map_err(|e| prepend(e, idx.to_string()))?;
             } else {
                 match &array.rest {
@@ -1838,7 +2337,7 @@ impl Arena {
                             .map_err(|e| prepend(e, idx.to_string()))?;
                     }
                     CompiledRest::Schema(rest) => {
-                        self.check_node(*rest, item, depth)
+                        self.check_value(*rest, item, child_depth, work, 0)
                             .map_err(|e| prepend(e, idx.to_string()))?;
                     }
                 }
@@ -1851,57 +2350,16 @@ impl Arena {
         &self,
         items: &[NodeId],
         value: &ZerxValue,
-        depth: usize,
+        input_depth: usize,
+        work: &mut ExecutionWork,
     ) -> Result<(), ZerxError> {
         let array = value.as_array().expect("checked array");
+        let child_depth = input_depth + 1;
         for (idx, (item, schema)) in array.iter().zip(items.iter()).enumerate() {
-            self.check_node(*schema, item, depth)
+            self.check_value(*schema, item, child_depth, work, 0)
                 .map_err(|e| prepend(e, idx.to_string()))?;
         }
         Ok(())
-    }
-
-    fn check_union_children(
-        &self,
-        _node: &Node,
-        variants: &[NodeId],
-        value: &ZerxValue,
-        depth: usize,
-    ) -> Result<(), ZerxError> {
-        let mut errors = Vec::new();
-        for variant in variants {
-            match self.check_node(*variant, value, depth) {
-                Ok(()) => return Ok(()),
-                Err(e) => errors.push(e),
-            }
-        }
-        Err(ZerxError::union(Vec::new(), errors))
-    }
-
-    fn check_one_of_children(
-        &self,
-        _node: &Node,
-        variants: &[NodeId],
-        value: &ZerxValue,
-        depth: usize,
-    ) -> Result<(), ZerxError> {
-        let mut matched = 0usize;
-        let mut errors = Vec::new();
-        for variant in variants {
-            match self.check_node(*variant, value, depth) {
-                Ok(()) => {
-                    matched += 1;
-                    if matched == 2 {
-                        return Err(types::one_of_ambiguous_error(2));
-                    }
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-        if matched == 1 {
-            return Ok(());
-        }
-        Err(ZerxError::union(Vec::new(), errors))
     }
 
     pub(crate) fn parse_node(
@@ -1910,279 +2368,522 @@ impl Arena {
         value: ZerxValue,
         depth: usize,
     ) -> Result<ZerxValue, ZerxError> {
-        let depth = depth + 1;
-        if depth > MAX_PARSE_DEPTH {
-            return Err(depth_error());
-        }
-        let node = &self.nodes[node_id];
-        if !self.vocabulary.allows_value_type(&value) {
-            return Err(domain_error(&value, &self.vocabulary));
-        }
-        if matches!(value, ZerxValue::Null) && node.modifiers.nullable {
-            return Ok(ZerxValue::Null);
-        }
-        if matches!(node.kind, NodeKind::Any | NodeKind::Json) {
-            check_domain_recursive(&value, &self.vocabulary)?;
-        }
-        self.kind_type_gate_check(&node.kind, &value)?;
-        self.check_structural_gates(&node.kind, &value, true)?;
-        run_validators(&node.validators, &value)?;
-        if let Some(entry) = &node.format_check {
-            run_format_check(entry, &value)?;
-        }
-        match &node.kind {
-            NodeKind::Any
-            | NodeKind::String
-            | NodeKind::Number { .. }
-            | NodeKind::Boolean
-            | NodeKind::Enum(_)
-            | NodeKind::Null
-            | NodeKind::Literal(_)
-            | NodeKind::Buffer
-            | NodeKind::Uri
-            | NodeKind::Url
-            | NodeKind::Json
-            | NodeKind::JsonSchema => {
-                run_refinements(node, &value)?;
-                Ok(value)
-            }
-            NodeKind::Ref(target) => {
-                let out = self.parse_node(*target, value, depth)?;
-                run_refinements(node, &out)?;
-                Ok(out)
-            }
-            NodeKind::Union(variants) => self.parse_union(node, variants, value, depth),
-            NodeKind::OneOf(variants) => self.parse_one_of(node, variants, value, depth),
-            NodeKind::DiscriminatedUnion(body) => {
-                let idx = self.check_discriminated_index(body, &value)?;
-                let out = self.parse_node(body.variants[idx], value, depth)?;
-                run_refinements(node, &out)?;
-                Ok(out)
-            }
-            NodeKind::Record(inner) => self.parse_record(node, *inner, value, depth),
-            NodeKind::Object(obj) => self.parse_object(node, obj, value, depth),
-            NodeKind::Array(array) => self.parse_array(node, array, value, depth),
-            NodeKind::Tuple(items) => self.parse_tuple(node, items, value, depth),
-        }
+        let mut work = ExecutionWork::new();
+        self.parse_value(node_id, value, depth, &mut work, 0)
     }
 
-    fn parse_union(
-        &self,
-        node: &Node,
-        variants: &[NodeId],
+    fn parse_value<'s>(
+        &'s self,
+        start: NodeId,
         value: ZerxValue,
-        depth: usize,
+        input_depth: usize,
+        work: &mut ExecutionWork,
+        start_steps: usize,
     ) -> Result<ZerxValue, ZerxError> {
-        let mut errors = Vec::new();
-        for variant in variants {
-            let candidate = value.clone();
-            match self.parse_node(*variant, candidate, depth) {
-                Ok(out) => {
-                    run_refinements(node, &out)?;
-                    return Ok(out);
+        let mut frames: Vec<ParseFrame<'s>> = Vec::new();
+        let mut next: Option<(NodeId, ZerxValue, usize, usize)> =
+            Some((start, value, input_depth, start_steps));
+        let mut result: Option<Result<ZerxValue, ZerxError>> = None;
+        loop {
+            if let Some((node_id, value, current_depth, steps)) = next.take() {
+                if steps > MAX_SAME_VALUE_STEPS {
+                    result = Some(Err(same_value_limit_error()));
+                    continue;
                 }
-                Err(e) => errors.push(e),
-            }
-        }
-        Err(ZerxError::union(Vec::new(), errors))
-    }
-
-    fn parse_one_of(
-        &self,
-        node: &Node,
-        variants: &[NodeId],
-        value: ZerxValue,
-        depth: usize,
-    ) -> Result<ZerxValue, ZerxError> {
-        let mut matched = 0usize;
-        let mut success: Option<ZerxValue> = None;
-        let mut errors = Vec::new();
-        for variant in variants {
-            let candidate = value.clone();
-            match self.parse_node(*variant, candidate, depth) {
-                Ok(out) => {
-                    matched += 1;
-                    if matched == 2 {
-                        return Err(types::one_of_ambiguous_error(2));
+                if is_container_value(&value) && current_depth >= MAX_PARSE_DEPTH {
+                    result = Some(Err(depth_error()));
+                    continue;
+                }
+                if let Err(err) = work.charge() {
+                    result = Some(Err(err));
+                    continue;
+                }
+                let node = &self.nodes[node_id];
+                match self.pre_kind_gates(node, &value, true) {
+                    Ok(true) => {
+                        result = Some(Ok(ZerxValue::Null));
+                        continue;
                     }
-                    success = Some(out);
+                    Err(err) => {
+                        result = Some(Err(err));
+                        continue;
+                    }
+                    Ok(false) => {}
                 }
-                Err(e) => errors.push(e),
-            }
-        }
-        if matched == 1 {
-            let out = success.expect("one successful branch");
-            run_refinements(node, &out)?;
-            Ok(out)
-        } else {
-            Err(ZerxError::union(Vec::new(), errors))
-        }
-    }
-
-    fn parse_record(
-        &self,
-        node: &Node,
-        inner: NodeId,
-        value: ZerxValue,
-        depth: usize,
-    ) -> Result<ZerxValue, ZerxError> {
-        let entries = match value {
-            ZerxValue::Object(map) => map.into_entries(),
-            _ => unreachable!("checked object"),
-        };
-        let mut output = Map::new();
-        for (key, item) in entries {
-            let parsed = self
-                .parse_node(inner, item, depth)
-                .map_err(|e| prepend(e, key.clone()))?;
-            output.insert(key, parsed);
-        }
-        let out = ZerxValue::Object(output);
-        run_refinements(node, &out)?;
-        Ok(out)
-    }
-
-    fn parse_object(
-        &self,
-        node: &Node,
-        obj: &CompiledObject,
-        value: ZerxValue,
-        depth: usize,
-    ) -> Result<ZerxValue, ZerxError> {
-        let entries = match value {
-            ZerxValue::Object(map) => map.into_entries(),
-            _ => unreachable!("checked object"),
-        };
-        let is_prestripped = |key: &str| obj.prestrip.iter().any(|k| k == key);
-        let effective: Vec<(String, ZerxValue)> = entries
-            .into_iter()
-            .filter(|(key, _)| {
-                if is_prestripped(key) {
-                    return false;
+                match &node.kind {
+                    NodeKind::Any
+                    | NodeKind::String
+                    | NodeKind::Number { .. }
+                    | NodeKind::Boolean
+                    | NodeKind::Enum(_)
+                    | NodeKind::Null
+                    | NodeKind::Literal(_)
+                    | NodeKind::Buffer
+                    | NodeKind::Uri
+                    | NodeKind::Url
+                    | NodeKind::Json
+                    | NodeKind::JsonSchema => {
+                        result = Some(run_refinements(node, &value).map(|_| value));
+                    }
+                    NodeKind::Ref(target) => {
+                        frames.push(ParseFrame::AfterRefine { node_id });
+                        next = Some((*target, value, current_depth, steps + 1));
+                    }
+                    NodeKind::Union(variants) => {
+                        let variant_steps = steps + 1;
+                        if variants.is_empty() {
+                            result = Some(Err(ZerxError::union(Vec::new(), Vec::new())));
+                        } else {
+                            let candidate = value.clone();
+                            frames.push(ParseFrame::Union {
+                                node_id,
+                                variants,
+                                next_index: 1,
+                                value,
+                                errors: Vec::new(),
+                                input_depth: current_depth,
+                                steps: variant_steps,
+                            });
+                            next = Some((variants[0], candidate, current_depth, variant_steps));
+                        }
+                    }
+                    NodeKind::OneOf(variants) => {
+                        let variant_steps = steps + 1;
+                        if variants.is_empty() {
+                            result = Some(Err(ZerxError::union(Vec::new(), Vec::new())));
+                        } else {
+                            let candidate = value.clone();
+                            frames.push(ParseFrame::OneOf {
+                                node_id,
+                                variants,
+                                next_index: 1,
+                                value,
+                                errors: Vec::new(),
+                                matched: 0,
+                                success: None,
+                                input_depth: current_depth,
+                                steps: variant_steps,
+                            });
+                            next = Some((variants[0], candidate, current_depth, variant_steps));
+                        }
+                    }
+                    NodeKind::DiscriminatedUnion(body) => {
+                        match self.check_discriminated_index(body, &value) {
+                            Ok(idx) => {
+                                frames.push(ParseFrame::AfterRefine { node_id });
+                                next = Some((body.variants[idx], value, current_depth, steps + 1));
+                            }
+                            Err(err) => result = Some(Err(err)),
+                        }
+                    }
+                    NodeKind::Record(_) => {
+                        let entries = match value {
+                            ZerxValue::Object(map) => map.into_entries(),
+                            _ => unreachable!("checked object"),
+                        };
+                        let mut frame = ParseFrame::Record {
+                            node_id,
+                            entries,
+                            next: 0,
+                            out: Map::new(),
+                            input_depth: current_depth,
+                        };
+                        match advance_parse_container(self, &mut frame) {
+                            ParseAdvance::Eval {
+                                node_id,
+                                value,
+                                input_depth,
+                            } => {
+                                frames.push(frame);
+                                next = Some((node_id, value, input_depth, 0));
+                            }
+                            ParseAdvance::Done(done) => result = Some(done),
+                        }
+                    }
+                    NodeKind::Array(_) => {
+                        let items = match value {
+                            ZerxValue::Array(items) => items,
+                            _ => unreachable!("checked array"),
+                        };
+                        let mut frame = ParseFrame::Array {
+                            node_id,
+                            out: Vec::with_capacity(items.len()),
+                            items,
+                            next: 0,
+                            input_depth: current_depth,
+                        };
+                        match advance_parse_container(self, &mut frame) {
+                            ParseAdvance::Eval {
+                                node_id,
+                                value,
+                                input_depth,
+                            } => {
+                                frames.push(frame);
+                                next = Some((node_id, value, input_depth, 0));
+                            }
+                            ParseAdvance::Done(done) => result = Some(done),
+                        }
+                    }
+                    NodeKind::Tuple(_) => {
+                        let owned = match value {
+                            ZerxValue::Array(items) => items,
+                            _ => unreachable!("checked array"),
+                        };
+                        let mut frame = ParseFrame::Tuple {
+                            node_id,
+                            out: Vec::with_capacity(owned.len()),
+                            items: owned,
+                            next: 0,
+                            input_depth: current_depth,
+                        };
+                        match advance_parse_container(self, &mut frame) {
+                            ParseAdvance::Eval {
+                                node_id,
+                                value,
+                                input_depth,
+                            } => {
+                                frames.push(frame);
+                                next = Some((node_id, value, input_depth, 0));
+                            }
+                            ParseAdvance::Done(done) => result = Some(done),
+                        }
+                    }
+                    NodeKind::Object(obj) => {
+                        let all_entries = match value {
+                            ZerxValue::Object(map) => map.into_entries(),
+                            _ => unreachable!("checked object"),
+                        };
+                        let is_prestripped = |key: &str| obj.prestrip.iter().any(|k| k == key);
+                        let entries: Vec<(String, ZerxValue)> = all_entries
+                            .into_iter()
+                            .filter(|(key, _)| {
+                                if is_prestripped(key) {
+                                    return false;
+                                }
+                                if obj.strip
+                                    && matches!(obj.extras, CompiledExtras::Closed)
+                                    && !obj.shape_index.contains_key(key)
+                                {
+                                    return false;
+                                }
+                                true
+                            })
+                            .collect();
+                        if matches!(obj.extras, CompiledExtras::Closed) {
+                            for (key, item) in &entries {
+                                if !obj.shape_index.contains_key(key) {
+                                    result = Some(Err(unknown_property_error(key, item)));
+                                    break;
+                                }
+                            }
+                            if result.is_some() {
+                                continue;
+                            }
+                        }
+                        let mut frame = ParseFrame::Object {
+                            node_id,
+                            entries,
+                            next: 0,
+                            out: Map::new(),
+                            shape_cursor: 0,
+                            input_depth: current_depth,
+                        };
+                        match advance_parse_container(self, &mut frame) {
+                            ParseAdvance::Eval {
+                                node_id,
+                                value,
+                                input_depth,
+                            } => {
+                                frames.push(frame);
+                                next = Some((node_id, value, input_depth, 0));
+                            }
+                            ParseAdvance::Done(done) => result = Some(done),
+                        }
+                    }
                 }
-                if obj.strip
-                    && matches!(obj.extras, CompiledExtras::Closed)
-                    && !obj.shape_index.contains_key(key)
-                {
-                    return false;
-                }
-                true
-            })
-            .collect();
-        if matches!(obj.extras, CompiledExtras::Closed) {
-            for (key, item) in &effective {
-                if !obj.shape_index.contains_key(key) {
-                    return Err(unknown_property_error(key, item));
-                }
-            }
-        }
-        let mut output = Map::new();
-        for (key, item) in effective {
-            if let Some(&idx) = obj.shape_index.get(&key) {
-                let field_id = obj.shape[idx].1;
-                let parsed = self
-                    .parse_node(field_id, item, depth)
-                    .map_err(|e| prepend(e, key.clone()))?;
-                output.insert(key, parsed);
             } else {
-                match &obj.extras {
-                    CompiledExtras::Closed => unreachable!("unknown gated"),
-                    CompiledExtras::Open => {
-                        check_domain_recursive(&item, &self.vocabulary)
-                            .map_err(|e| prepend(e, key.clone()))?;
-                        output.insert(key, item);
+                let outcome = result.take().expect("parse result to deliver");
+                let Some(frame) = frames.pop() else {
+                    return outcome;
+                };
+                match frame {
+                    ParseFrame::AfterRefine { node_id } => {
+                        result = Some(match outcome {
+                            Ok(out) => match run_refinements(&self.nodes[node_id], &out) {
+                                Ok(()) => Ok(out),
+                                Err(err) => Err(err),
+                            },
+                            Err(err) => Err(err),
+                        });
                     }
-                    CompiledExtras::Schema(extra) => {
-                        let parsed = self
-                            .parse_node(*extra, item, depth)
-                            .map_err(|e| prepend(e, key.clone()))?;
-                        output.insert(key, parsed);
+                    ParseFrame::Union {
+                        node_id,
+                        variants,
+                        next_index,
+                        value,
+                        mut errors,
+                        input_depth,
+                        steps,
+                    } => match outcome {
+                        Ok(out) => {
+                            result = Some(match run_refinements(&self.nodes[node_id], &out) {
+                                Ok(()) => Ok(out),
+                                Err(err) => Err(err),
+                            });
+                        }
+                        Err(err) => {
+                            if is_resource_exhaustion(&err) {
+                                result = Some(Err(err));
+                            } else {
+                                errors.push(err);
+                                if next_index < variants.len() {
+                                    let candidate = value.clone();
+                                    frames.push(ParseFrame::Union {
+                                        node_id,
+                                        variants,
+                                        next_index: next_index + 1,
+                                        value,
+                                        errors,
+                                        input_depth,
+                                        steps,
+                                    });
+                                    next =
+                                        Some((variants[next_index], candidate, input_depth, steps));
+                                } else {
+                                    result = Some(Err(ZerxError::union(Vec::new(), errors)));
+                                }
+                            }
+                        }
+                    },
+                    ParseFrame::OneOf {
+                        node_id,
+                        variants,
+                        next_index,
+                        value,
+                        mut errors,
+                        matched,
+                        mut success,
+                        input_depth,
+                        steps,
+                    } => match outcome {
+                        Ok(out) => {
+                            let matched = matched + 1;
+                            if matched == 2 {
+                                result = Some(Err(types::one_of_ambiguous_error(2)));
+                            } else {
+                                success = Some(out);
+                                if next_index < variants.len() {
+                                    let candidate = value.clone();
+                                    frames.push(ParseFrame::OneOf {
+                                        node_id,
+                                        variants,
+                                        next_index: next_index + 1,
+                                        value,
+                                        errors,
+                                        matched,
+                                        success,
+                                        input_depth,
+                                        steps,
+                                    });
+                                    next =
+                                        Some((variants[next_index], candidate, input_depth, steps));
+                                } else {
+                                    let out = success.expect("one successful branch");
+                                    result =
+                                        Some(match run_refinements(&self.nodes[node_id], &out) {
+                                            Ok(()) => Ok(out),
+                                            Err(err) => Err(err),
+                                        });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if is_resource_exhaustion(&err) {
+                                result = Some(Err(err));
+                            } else {
+                                errors.push(err);
+                                if next_index < variants.len() {
+                                    let candidate = value.clone();
+                                    frames.push(ParseFrame::OneOf {
+                                        node_id,
+                                        variants,
+                                        next_index: next_index + 1,
+                                        value,
+                                        errors,
+                                        matched,
+                                        success,
+                                        input_depth,
+                                        steps,
+                                    });
+                                    next =
+                                        Some((variants[next_index], candidate, input_depth, steps));
+                                } else if matched == 1 {
+                                    let out = success.expect("one successful branch");
+                                    result =
+                                        Some(match run_refinements(&self.nodes[node_id], &out) {
+                                            Ok(()) => Ok(out),
+                                            Err(err) => Err(err),
+                                        });
+                                } else {
+                                    result = Some(Err(ZerxError::union(Vec::new(), errors)));
+                                }
+                            }
+                        }
+                    },
+                    ParseFrame::Record {
+                        node_id,
+                        entries,
+                        next: next_index,
+                        mut out,
+                        input_depth,
+                    } => {
+                        let key = entries[next_index].0.clone();
+                        match outcome {
+                            Err(err) => result = Some(Err(prepend(err, key))),
+                            Ok(parsed) => {
+                                out.insert(key, parsed);
+                                let mut updated = ParseFrame::Record {
+                                    node_id,
+                                    entries,
+                                    next: next_index + 1,
+                                    out,
+                                    input_depth,
+                                };
+                                match advance_parse_container(self, &mut updated) {
+                                    ParseAdvance::Eval {
+                                        node_id,
+                                        value,
+                                        input_depth,
+                                    } => {
+                                        frames.push(updated);
+                                        next = Some((node_id, value, input_depth, 0));
+                                    }
+                                    ParseAdvance::Done(done) => result = Some(done),
+                                }
+                            }
+                        }
+                    }
+                    ParseFrame::Array {
+                        node_id,
+                        items,
+                        next: next_index,
+                        mut out,
+                        input_depth,
+                    } => match outcome {
+                        Err(err) => {
+                            result = Some(Err(prepend(err, next_index.to_string())));
+                        }
+                        Ok(parsed) => {
+                            out.push(parsed);
+                            let mut updated = ParseFrame::Array {
+                                node_id,
+                                items,
+                                next: next_index + 1,
+                                out,
+                                input_depth,
+                            };
+                            match advance_parse_container(self, &mut updated) {
+                                ParseAdvance::Eval {
+                                    node_id,
+                                    value,
+                                    input_depth,
+                                } => {
+                                    frames.push(updated);
+                                    next = Some((node_id, value, input_depth, 0));
+                                }
+                                ParseAdvance::Done(done) => result = Some(done),
+                            }
+                        }
+                    },
+                    ParseFrame::Tuple {
+                        node_id,
+                        items,
+                        next: next_index,
+                        mut out,
+                        input_depth,
+                    } => match outcome {
+                        Err(err) => {
+                            result = Some(Err(prepend(err, next_index.to_string())));
+                        }
+                        Ok(parsed) => {
+                            out.push(parsed);
+                            let mut updated = ParseFrame::Tuple {
+                                node_id,
+                                items,
+                                next: next_index + 1,
+                                out,
+                                input_depth,
+                            };
+                            match advance_parse_container(self, &mut updated) {
+                                ParseAdvance::Eval {
+                                    node_id,
+                                    value,
+                                    input_depth,
+                                } => {
+                                    frames.push(updated);
+                                    next = Some((node_id, value, input_depth, 0));
+                                }
+                                ParseAdvance::Done(done) => result = Some(done),
+                            }
+                        }
+                    },
+                    ParseFrame::Object {
+                        node_id,
+                        entries,
+                        next: next_index,
+                        mut out,
+                        shape_cursor,
+                        input_depth,
+                    } => {
+                        let entry_stage = next_index < entries.len();
+                        let key = if entry_stage {
+                            entries[next_index].0.clone()
+                        } else {
+                            match &self.nodes[node_id].kind {
+                                NodeKind::Object(obj) => obj.shape[shape_cursor].0.clone(),
+                                _ => unreachable!("object frame points at object node"),
+                            }
+                        };
+                        match outcome {
+                            Err(err) => result = Some(Err(prepend(err, key))),
+                            Ok(parsed) => {
+                                out.insert(key, parsed);
+                                let mut updated = if entry_stage {
+                                    ParseFrame::Object {
+                                        node_id,
+                                        entries,
+                                        next: next_index + 1,
+                                        out,
+                                        shape_cursor,
+                                        input_depth,
+                                    }
+                                } else {
+                                    ParseFrame::Object {
+                                        node_id,
+                                        entries,
+                                        next: next_index,
+                                        out,
+                                        shape_cursor: shape_cursor + 1,
+                                        input_depth,
+                                    }
+                                };
+                                match advance_parse_container(self, &mut updated) {
+                                    ParseAdvance::Eval {
+                                        node_id,
+                                        value,
+                                        input_depth,
+                                    } => {
+                                        frames.push(updated);
+                                        next = Some((node_id, value, input_depth, 0));
+                                    }
+                                    ParseAdvance::Done(done) => result = Some(done),
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        for (key, field_id) in &obj.shape {
-            if output.get(key).is_some() {
-                continue;
-            }
-            let field = &self.nodes[*field_id];
-            if field.modifiers.optional || obj.all_optional {
-                if let Some(default) = &field.modifiers.default {
-                    let parsed = self
-                        .parse_node(*field_id, default.clone(), depth)
-                        .map_err(|e| prepend(e, key.clone()))?;
-                    output.insert(key.clone(), parsed);
-                }
-            } else {
-                return Err(required_error(key));
-            }
-        }
-        let out = ZerxValue::Object(output);
-        run_refinements(node, &out)?;
-        Ok(out)
-    }
-
-    fn parse_array(
-        &self,
-        node: &Node,
-        array: &CompiledArray,
-        value: ZerxValue,
-        depth: usize,
-    ) -> Result<ZerxValue, ZerxError> {
-        let owned = match value {
-            ZerxValue::Array(items) => items,
-            _ => unreachable!("checked array"),
-        };
-        let mut output = Vec::with_capacity(owned.len());
-        for (idx, item) in owned.into_iter().enumerate() {
-            if idx < array.prefix.len() {
-                let parsed = self
-                    .parse_node(array.prefix[idx], item, depth)
-                    .map_err(|e| prepend(e, idx.to_string()))?;
-                output.push(parsed);
-            } else {
-                match &array.rest {
-                    CompiledRest::Closed => unreachable!("closed length gated"),
-                    CompiledRest::Open => {
-                        check_domain_recursive(&item, &self.vocabulary)
-                            .map_err(|e| prepend(e, idx.to_string()))?;
-                        output.push(item);
-                    }
-                    CompiledRest::Schema(rest) => {
-                        let parsed = self
-                            .parse_node(*rest, item, depth)
-                            .map_err(|e| prepend(e, idx.to_string()))?;
-                        output.push(parsed);
-                    }
-                }
-            }
-        }
-        let out = ZerxValue::Array(output);
-        run_refinements(node, &out)?;
-        Ok(out)
-    }
-
-    fn parse_tuple(
-        &self,
-        node: &Node,
-        items: &[NodeId],
-        value: ZerxValue,
-        depth: usize,
-    ) -> Result<ZerxValue, ZerxError> {
-        let owned = match value {
-            ZerxValue::Array(items) => items,
-            _ => unreachable!("checked array"),
-        };
-        let mut output = Vec::with_capacity(owned.len());
-        for (idx, (item, schema)) in owned.into_iter().zip(items.iter()).enumerate() {
-            let parsed = self
-                .parse_node(*schema, item, depth)
-                .map_err(|e| prepend(e, idx.to_string()))?;
-            output.push(parsed);
-        }
-        let out = ZerxValue::Array(output);
-        run_refinements(node, &out)?;
-        Ok(out)
     }
 }
 
@@ -2795,6 +3496,7 @@ impl SchemaView {
                 }
                 Entry::Node(id) => match self.state.arena.check_node(*id, value, 0) {
                     Ok(()) => return Ok(()),
+                    Err(e) if is_resource_exhaustion(&e) => return Err(e),
                     Err(e) => errors.push(e),
                 },
             }

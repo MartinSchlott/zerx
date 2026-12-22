@@ -66,6 +66,13 @@ id: zrx9bug0col0done00000001
 
 Resolved and verified.
 
+### Restricted open-domain validation recurses on caller-built deep values
+
+id: {new}
+severity: major
+
+Resolved on zerx-4 by d77b2d2 under DevLead's explicit 2026-12-22 ad hoc authorization beside the validation-fixes plan. Restricted Any/Json and open-position domain checks now walk iteratively and return PARSE_DEPTH_EXCEEDED beyond the container bound, preserving source-order error selection and paths. Check, parse and SchemaView boundaries and fatal variant propagation passed on a 2 MiB debug stack; borrowed checks also safely refuse 10,000-container inputs. The variant assertions require the accompanying engine fatal-propagation fix; verification covers the combined state. Caller-owned recursive operations remain covered by their separate accepted card.
+
 ### Missing lazy field ignores the inner schema's optional/default
 
 id: {new}
