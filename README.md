@@ -2,7 +2,7 @@
 
 Runtime schema validation for Rust data, including bytes and optional Lua input.
 
-This checkout on `zerx-4` contains unreleased compiled-schema work. Package metadata is 4.0.0; the released 3.3.0 API differs. No zerx 4 release is published. Native Rust traits and optional derive are available in this checkout.
+`main` carries zerx 4 (package version 4.0.0). It is not published on crates.io and has no release tag yet; pin a commit. The incompatible 3.x line lives on branch `3.x` and receives fixes only.
 
 ```rust
 use zerx::{Modify, Schema, ZerxValue};
