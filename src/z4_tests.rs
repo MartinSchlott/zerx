@@ -6660,3 +6660,96 @@ fn annotated_plain_any_positions_preserve_annotations_and_fixpoint() {
     }
     assert!(matches!(json_rest.at_key("0").unwrap(), Position::Open(_)));
 }
+
+#[test]
+fn restricted_open_domain_depth_is_stack_safe() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            fn nested(depth: usize) -> ZerxValue {
+                let mut value = ZerxValue::Bool(true);
+                for _ in 0..depth {
+                    value = ZerxValue::Array(vec![value]);
+                }
+                value
+            }
+            let vocabulary = Vocabulary::standard()
+                .restrict_types(["array", "object", "boolean"])
+                .unwrap();
+            for document in [serde_json::json!({}), serde_json::json!({"format":"json"})] {
+                let schema = from_value_schema_with(
+                    &ZerxValue::from_serialize(&document).unwrap(),
+                    &ImportOptions {
+                        strip_unknown: false,
+                        vocabulary: vocabulary.clone(),
+                    },
+                )
+                .unwrap();
+                let schema = compile(schema);
+                let view = match schema.at(&[]).unwrap() {
+                    Position::Open(view) | Position::Described(view) => view,
+                    Position::Excluded => panic!("root excluded"),
+                };
+                for depth in [100, 101, 200] {
+                    let value = nested(depth);
+                    if depth == 100 {
+                        schema.check(&value).unwrap();
+                        view.check(&value).unwrap();
+                        schema.parse(nested(depth)).unwrap();
+                    } else {
+                        assert_eq!(
+                            schema.check(&value).unwrap_err().code,
+                            ErrorCode::PARSE_DEPTH_EXCEEDED
+                        );
+                        assert_eq!(
+                            view.check(&value).unwrap_err().code,
+                            ErrorCode::PARSE_DEPTH_EXCEEDED
+                        );
+                        assert_eq!(
+                            schema.parse(nested(depth)).unwrap_err().code,
+                            ErrorCode::PARSE_DEPTH_EXCEEDED
+                        );
+                    }
+                    crate::value::dispose(value);
+                }
+                let extreme = nested(10_000);
+                assert_eq!(
+                    schema.check(&extreme).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+                assert_eq!(
+                    view.check(&extreme).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+                crate::value::dispose(extreme);
+            }
+            // Domain exhaustion must also escape branch selection.
+            for keyword in ["anyOf", "oneOf"] {
+                let mut document = serde_json::json!({});
+                document[keyword] = serde_json::json!([{}, {"type":"array","items":true}]);
+                let schema = compile(
+                    from_value_schema_with(
+                        &ZerxValue::from_serialize(&document).unwrap(),
+                        &ImportOptions {
+                            strip_unknown: false,
+                            vocabulary: vocabulary.clone(),
+                        },
+                    )
+                    .unwrap(),
+                );
+                let value = nested(101);
+                assert_eq!(
+                    schema.check(&value).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+                assert_eq!(
+                    schema.parse(nested(101)).unwrap_err().code,
+                    ErrorCode::PARSE_DEPTH_EXCEEDED
+                );
+                crate::value::dispose(value);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

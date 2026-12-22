@@ -1428,27 +1428,46 @@ fn domain_error(value: &ZerxValue, vocabulary: &Vocabulary) -> ZerxError {
     .received(types::type_tag(value))
 }
 
-/// Recursive admitted-domain check with structured value paths. It is called
-/// only where the schema imposes no child schema (Any/Json/open extras/rest).
+/// Admitted-domain check for positions without a child schema. The explicit
+/// stack also bounds caller-built values that bypass serialization guards.
 fn check_domain_recursive(value: &ZerxValue, vocabulary: &Vocabulary) -> Result<(), ZerxError> {
     if vocabulary.admitted_types() == crate::vocabulary::ALL_TYPES {
         return Ok(());
     }
-    if !vocabulary.allows_value_type(value) {
-        return Err(domain_error(value, vocabulary));
-    }
-    match value {
-        ZerxValue::Array(items) => {
-            for (i, item) in items.iter().enumerate() {
-                check_domain_recursive(item, vocabulary).map_err(|e| prepend(e, i.to_string()))?;
+    let mut pending = vec![(value, 0, Vec::<String>::new())];
+    while let Some((value, depth, path)) = pending.pop() {
+        let depth =
+            depth + usize::from(matches!(value, ZerxValue::Array(_) | ZerxValue::Object(_)));
+        let error = if depth > MAX_PARSE_DEPTH {
+            Some(depth_error())
+        } else if !vocabulary.allows_value_type(value) {
+            Some(domain_error(value, vocabulary))
+        } else {
+            None
+        };
+        if let Some(mut error) = error {
+            for segment in path.into_iter().rev() {
+                error = prepend(error, segment);
             }
+            return Err(error);
         }
-        ZerxValue::Object(map) => {
-            for (key, item) in map.iter() {
-                check_domain_recursive(item, vocabulary).map_err(|e| prepend(e, key.to_owned()))?;
-            }
+        let children: Vec<_> = match value {
+            ZerxValue::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| (i.to_string(), item))
+                .collect(),
+            ZerxValue::Object(map) => map
+                .iter()
+                .map(|(key, item)| (key.to_owned(), item))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (segment, child) in children.into_iter().rev() {
+            let mut child_path = path.clone();
+            child_path.push(segment);
+            pending.push((child, depth, child_path));
         }
-        _ => {}
     }
     Ok(())
 }
