@@ -68,6 +68,7 @@ None.
 - Without prefixItems, absent items MUST admit domain-valid array elements.
 - With prefixItems present, including an empty prefix, absent items MUST leave the rest open.
 - Both imports of prefixItems with items:false MUST use exact tuple length when minItems is absent or at most the prefix length and maxItems is absent or at least the prefix length.
+- The export of a built closed prefix array that accepts shorter values MUST stay faithful to JSON Schema; its narrowing to an exact tuple on re-import is an accepted limit, outside the roundtrip promise.
 - Closed arrays without a prefix MUST export explicit items:false.
 - Open array rest MUST export as an empty schema.
 - All examples and supported annotations MUST reconstruct without dropping entries.

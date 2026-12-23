@@ -1022,6 +1022,11 @@ impl ArraySchema {
         self
     }
 
+    /// Closes the array after its prefix; shorter arrays stay valid.
+    ///
+    /// zerx reads the exported schema of such an array back as an exact tuple.
+    /// For a schema that keeps its meaning through export and import, set `min`
+    /// and `max` both to the prefix length, or use [`tuple()`].
     pub fn closed_items(mut self) -> Self {
         if let SchemaKind::Array(ref mut body) = self.0.kind {
             body.rest = ArrayRest::Closed;

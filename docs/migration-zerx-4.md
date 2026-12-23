@@ -90,7 +90,10 @@ Schemas refused by zerx 3 but representable in 4 remain supported: properties wi
 schema-valued extras, explicit required plus default, open/typed prefix tails and
 large exact bounds. They follow JSON Schema 2020-12 except absent
 additionalProperties stays closed. Absent items after prefixItems is open. Both imports of prefixItems with items:false retain zerx 3's exact tuple length when minItems is absent or at most the prefix length and maxItems is absent or at least that length.
-Since 4.0.1, native import uses the same exact-tuple rule as JSON import, replacing 4.0.0's shorter-prefix acceptance for these documents. Open rest exports {}.
+Since 4.0.1, native import uses the same exact-tuple rule as JSON import, replacing 4.0.0's shorter-prefix acceptance for these documents.
+An array built with prefix_items(..).closed_items() still accepts shorter arrays, but
+its export is read back as an exact tuple; set min and max both to the prefix length,
+or use tuple(), if the schema has to keep its meaning through export and import. Open rest exports {}.
 This is not a complete JSON Schema conformance claim.
 
 Resource exhaustion remains fatal through alternatives, views, defaults and Lua.
