@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "zerx"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "regex",
  "serde",
@@ -155,7 +155,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zerx 3.3.0",
- "zerx 4.0.0",
+ "zerx 4.0.1",
 ]
 
 [[package]]

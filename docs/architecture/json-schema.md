@@ -67,8 +67,7 @@ None.
 - Properties MUST coexist with schema-valued extras; prefixItems MUST coexist with typed/open/closed rest.
 - Without prefixItems, absent items MUST admit domain-valid array elements.
 - With prefixItems present, including an empty prefix, absent items MUST leave the rest open.
-- JSON import of prefixItems with items:false MUST retain zerx 3 exact tuple length for previously accepted shapes.
-- Native import MUST preserve represented closed arrays that permit shorter prefixes; explicit tuple bounds MUST retain exact length.
+- Both imports of prefixItems with items:false MUST use exact tuple length when minItems is absent or at most the prefix length and maxItems is absent or at least the prefix length.
 - Closed arrays without a prefix MUST export explicit items:false.
 - Open array rest MUST export as an empty schema.
 - All examples and supported annotations MUST reconstruct without dropping entries.

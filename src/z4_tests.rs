@@ -7298,6 +7298,9 @@ fn arrays_absent_items_prefix_open_builder_roundtrip_and_navigation() {
         )),
     ];
     for (idx, case) in builder_cases.iter().enumerate() {
+        if idx == 1 {
+            continue; // Closed prefixes normalize to exact tuples on import.
+        }
         let native = case.to_value_schema().unwrap();
         let reimported = from_value_schema(&native).unwrap().compile().unwrap();
         let reexported = reimported.to_value_schema().unwrap();
@@ -7316,6 +7319,13 @@ fn arrays_absent_items_prefix_open_builder_roundtrip_and_navigation() {
         ErrorCode::ARRAY_TOO_LONG
     );
     let prefix_closed_builder = &builder_cases[1];
+    prefix_closed_builder.check(&arr(vec![])).unwrap();
+    let exported = prefix_closed_builder.to_value_schema().unwrap();
+    let normalized = from_value_schema(&exported).unwrap().compile().unwrap();
+    assert_eq!(
+        normalized.check(&arr(vec![])).unwrap_err().code,
+        ErrorCode::TUPLE_LENGTH_MISMATCH
+    );
     prefix_closed_builder
         .check(&arr(vec![string_value("x")]))
         .unwrap();
@@ -7681,4 +7691,72 @@ fn same_value_steps_restart_at_every_sibling_position() {
         parsed.get("items").unwrap().as_array().unwrap().len(),
         Z4_CHAIN_SIBLINGS
     );
+}
+
+#[test]
+fn closed_prefix_imports_share_bounds_diagnostics_and_roundtrips() {
+    // Unit conformance and round-trip boundary: both adapters use tuple
+    // semantics exactly when the bounds bracket the prefix length.
+    for min in [None, Some(0), Some(1), Some(2), Some(3)] {
+        for max in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let mut doc = serde_json::json!({
+                "type": "array", "prefixItems": [{"type":"string"}, {"type":"string"}],
+                "items": false
+            });
+            if let Some(n) = min {
+                doc["minItems"] = n.into();
+            }
+            if let Some(n) = max {
+                doc["maxItems"] = n.into();
+            }
+            let native = ZerxValue::from_serialize(&doc).unwrap();
+            let json_schema = from_json_schema(&doc).unwrap().compile();
+            let native_schema = from_value_schema(&native).unwrap().compile();
+            let (json_schema, native_schema) = match (json_schema, native_schema) {
+                (Ok(j), Ok(n)) => (j, n),
+                (Err(j), Err(n)) => {
+                    assert_eq!(j.code, n.code);
+                    continue;
+                }
+                pair => panic!("import disagreement for {doc}: {pair:?}"),
+            };
+            assert_eq!(
+                json_schema.to_json_schema().unwrap(),
+                native_schema.to_json_schema().unwrap()
+            );
+            assert!(json_schema
+                .to_value_schema()
+                .unwrap()
+                .is_identical(&native_schema.to_value_schema().unwrap()));
+            let native_to_json = from_json_schema(&native_schema.to_json_schema().unwrap())
+                .unwrap()
+                .compile()
+                .unwrap();
+            let json_to_native = from_value_schema(&json_schema.to_value_schema().unwrap())
+                .unwrap()
+                .compile()
+                .unwrap();
+            for len in 0..=3 {
+                let value = ZerxValue::Array(vec![ZerxValue::String("a".into()); len]);
+                let expected = json_schema.check(&value).map_err(|e| e.code);
+                for schema in [&native_schema, &native_to_json, &json_to_native] {
+                    assert_eq!(
+                        schema.check(&value).map_err(|e| e.code),
+                        expected,
+                        "{doc}, length {len}"
+                    );
+                }
+                if min.is_none_or(|n| n <= 2) && max.is_none_or(|n| n >= 2) {
+                    assert_eq!(
+                        expected,
+                        if len == 2 {
+                            Ok(())
+                        } else {
+                            Err(ErrorCode::TUPLE_LENGTH_MISMATCH)
+                        }
+                    );
+                }
+            }
+        }
+    }
 }

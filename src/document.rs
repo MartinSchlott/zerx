@@ -1810,16 +1810,9 @@ enum ImportPhase {
     Lookup,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ImportMode {
-    Native,
-    LegacyJson,
-}
-
 struct ImportContext {
     defs: HashSet<String>,
     strip_unknown: bool,
-    mode: ImportMode,
     depth: Cell<usize>,
     phase: Cell<ImportPhase>,
     records: RefCell<Vec<(Vec<String>, usize)>>,
@@ -2739,14 +2732,7 @@ fn import_array_type(
         // bracketing values inside n. Out-of-range 4-only bounds stay array
         // semantics because zerx 3 refused them.
         let old_tuple_compatible = min.is_none_or(|m| m <= n) && max.is_none_or(|m| m >= n);
-        // Old JSON import always narrowed prefixItems+items:false to an exact
-        // tuple. Native 4 import keeps the same tuple for the exported tuple
-        // shape (explicit exact min/max), and keeps closed arrays for builder
-        // representations that admit shorter arrays.
-        let native_tuple_shape = min == Some(n) && max == Some(n);
-        let tuple_exact = matches!(rest, ArrayRest::Closed)
-            && old_tuple_compatible
-            && (ctx.mode == ImportMode::LegacyJson || native_tuple_shape);
+        let tuple_exact = matches!(rest, ArrayRest::Closed) && old_tuple_compatible;
         if tuple_exact {
             let mut tb = crate::tuple(items);
             if unique {
@@ -3042,21 +3028,6 @@ pub fn from_value_schema_with(
     value: &ZerxValue,
     opts: &ImportOptions,
 ) -> Result<Schema, ZerxError> {
-    from_value_schema_mode(value, opts, ImportMode::Native)
-}
-
-pub(crate) fn from_value_schema_legacy_with(
-    value: &ZerxValue,
-    opts: &ImportOptions,
-) -> Result<Schema, ZerxError> {
-    from_value_schema_mode(value, opts, ImportMode::LegacyJson)
-}
-
-fn from_value_schema_mode(
-    value: &ZerxValue,
-    opts: &ImportOptions,
-    mode: ImportMode,
-) -> Result<Schema, ZerxError> {
     if document_depth_exceeds(value, MAX_IMPORT_DOCUMENT_DEPTH) {
         return Err(import_document_depth_error());
     }
@@ -3070,7 +3041,6 @@ fn from_value_schema_mode(
     let ctx = ImportContext {
         defs: def_names,
         strip_unknown: opts.strip_unknown,
-        mode,
         depth: Cell::new(0),
         phase: Cell::new(ImportPhase::Lookup),
         records: RefCell::new(Vec::new()),
