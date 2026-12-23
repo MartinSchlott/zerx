@@ -2,7 +2,7 @@
 
 Runtime schema validation for Rust data, including bytes and optional Lua input.
 
-`main` carries zerx 4 (package version 4.0.0). It is not published on crates.io and has no release tag yet; pin a commit. The previous Rust API line lives on branch `3.x` and receives fixes only.
+The current release is 4.0.0, tagged `v4.0.0`. It is not published on crates.io; use the git dependency and pin the tag. The previous Rust API line lives on branch `3.x` and receives fixes only.
 
 ```rust
 use zerx::{Modify, Schema, ZerxValue};

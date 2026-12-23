@@ -1,6 +1,6 @@
 # Migration to zerx 4
 
-Version 4.0.0 on main is unreleased. Pin a commit; branch 3.x remains unchanged.
+Version 4.0.0 is released as git tag `v4.0.0`. Pin the tag; branch 3.x remains unchanged.
 Schemas accepted by zerx 3 retain validation, parsed output, diagnostics and JSON
 export behavior, with the retained distinctions below. The Rust execution API changes.
 
