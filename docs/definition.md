@@ -11,7 +11,7 @@
 - The product covers runtime validation of dynamic values against schemas that are built, cloned, sliced, and extended at runtime.
 - The product covers bidirectional JSON Schema (Draft 2020-12) export and import, carrying non-JSON types through format markers.
 - The product covers validation of non-JSON-clean values: binary buffers (with MIME) natively, and Lua values via schema-directed validation under an optional feature.
-- The product MUST support native schema documents with restrictive caller-owned vocabulary and lossless fallible JSON adaptation.
+- The product MUST support native schema documents, optional restrictive caller-owned vocabulary and lossless fallible JSON adaptation.
 
 - The product MUST support native Rust schema description and owned conversion, with optional derivation.
 
@@ -26,11 +26,12 @@
 - `Runtime schema assembly` — schemas are values built from runtime data and composed via `omit`, `partial`, and `extend`.
 - `Dynamic value access` — values MUST support ordered map editing, RFC 6901 read and mutable access, and typed deserialization.
 - `Dynamic value validation` — explicitly compiled schemas MUST check borrowed values or parse owned values; the serde convenience MUST serialize once and parse.
+- `Field defaults` — missing defaulted builder fields MUST be omittable; owned parsing MUST validate defaults when inserting them.
 - `Non-JSON-clean validation` — buffers and Lua data values validate without first being made JSON-clean.
 - `Strict validation` — unknown object properties are rejected by default; relaxing is explicit.
 - `Bidirectional JSON Schema` — schemas export to and import from JSON Schema, with format markers preserving non-JSON types.
 - `Schema navigation` — conservative reusable subvalue views MUST support borrowed checks and possible-type guidance; whole-value mutation MUST be validated at the root.
-- `Restricted import` — immutable vocabulary MUST restrict admitted types, keywords and owned formats without changing their meaning.
+- `Restricted import` — callers MAY restrict admitted types, keywords and owned formats; default import MUST preserve unknown annotations and formats.
 - `Bounded input` — deep or cyclic input, values and JSON Schema documents are refused with a structured error, never by a stack overflow.
 
 - `Native Rust types` — fallible description and conversion MUST connect Rust data to native values, with explicit numeric and roundtrip limits.

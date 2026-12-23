@@ -2,28 +2,30 @@
 
 Runtime schema validation for Rust data, including bytes and optional Lua input.
 
-`main` carries zerx 4 (package version 4.0.0). It is not published on crates.io and has no release tag yet; pin a commit. The incompatible 3.x line lives on branch `3.x` and receives fixes only.
+`main` carries zerx 4 (package version 4.0.0). It is not published on crates.io and has no release tag yet; pin a commit. The previous Rust API line lives on branch `3.x` and receives fixes only.
 
 ```rust
 use zerx::{Modify, Schema, ZerxValue};
 
 let builder: Schema = zerx::object([
     ("name", zerx::string().min(2).into()),
-    ("role", zerx::string().default("guest").optional().into()),
+    ("role", zerx::string().default("guest").into()),
 ]).into();
 let schema = builder.compile()?;
 let input = ZerxValue::from_serialize(&serde_json::json!({"name":"Ada"}))?;
 schema.check(&input)?;       // borrowed: no defaults, stripping or payload copies
-let output = schema.parse(input)?; // owned: inserts the optional role default
+let output = schema.parse(input)?; // owned: inserts the role default
 assert_eq!(output.get("role").and_then(ZerxValue::as_str), Some("guest"));
 # Ok::<(), zerx::ZerxError>(())
 ```
 
-Compile once and share `CompiledSchema` across threads. Builders remain infallible and typed; compilation diagnoses invalid defaults, definitions, patterns and non-progress recursion. `validate(&serializable)` on a compiled handle serializes once and parses. `validate_lua` also belongs to the compiled handle under the `lua` feature.
+Compile once and share `CompiledSchema` across threads. Builders remain infallible and typed; compilation diagnoses invalid definitions, patterns and non-progress recursion. Defaults are checked when parse inserts them; an unused invalid default does not fail import, compile or check. `validate(&serializable)` on a compiled handle serializes once and parses. `validate_lua` also belongs to the compiled handle under the `lua` feature.
 
-`from_value_schema` imports native documents preserving bytes and full-range bounds. `from_json_schema` is an adapter to the same core. Both return builders. Compiled native export preserves representable documents; JSON export returns `Result` and refuses loss. Runtime predicates and caller stripping are not exported. Checked-fragment collisions retain their documented conservative fail-closed export boundary.
+`from_value_schema` imports native documents preserving bytes and full-range bounds. `from_json_schema` is an adapter to the same core. Both return builders. Compiled native export preserves representable documents; JSON export returns `Result` and refuses loss. A `buffer()` schema itself exports as `{"type":"string","format":"buffer"}`; refusal of native bytes concerns bytes inside literal, default and example payloads. Runtime predicates and caller stripping are not exported. Checked-fragment collisions retain their documented conservative fail-closed export boundary.
 
-Imported arrays without `items` or `prefixItems` admit domain-valid elements. A present `prefixItems` (even empty) still closes the rest when `items` is absent; use explicit `items:false` for a closed array without a prefix. String-keyed Rust map descriptions emit object type and `additionalProperties`, without `format:record` or empty `properties`.
+Validation and JSON export preserve zerx 3 behavior for schemas it accepted, including closed objects by default, checked special-type markers, permissive unknown annotations and mathematical schema numeric equality. Rust `ZerxValue::PartialEq` and `Hash` retain their integer/float distinction. This is not a full JSON Schema conformance claim.
+
+Arrays with absent `items` have open rest, including after `prefixItems`. Imported `prefixItems` with `items:false` retains zerx 3 exact tuple length; use explicit `items:false` for a closed array without a prefix. Open arrays export `items:{}`. String-keyed Rust map descriptions emit object type and `additionalProperties`, without `format:record` or empty `properties`.
 
 Container nesting is bounded at 100 independently of same-value schema traversal. Ref/union chains have a same-value step guard that restarts at each child position; validation has no total-work cap based on input size. Navigation retains separate budgets. Guard exhaustion returns `PARSE_DEPTH_EXCEEDED` through check, parse, views and Lua rather than a variant mismatch.
 
@@ -52,4 +54,4 @@ Native `Bytes` represents a buffer; `Vec<u8>` represents an integer array. Optio
 
 Read [migration notes](docs/migration-zerx-4.md) for breaking changes and limits. [Definition](docs/definition.md), [decisions](docs/decisions.md) and [architecture](docs/architecture/_overview.md) define current intent.
 
-Run `scripts/verify all` for formatting, lint, the Lua/derive feature matrix, isolated arbitrary-precision tests, macro/consumer tests and diagnostic compile failures. [docs/tests.md](docs/tests.md) defines the verification contract.
+Run `scripts/verify all` for formatting, lint, the Lua/derive feature matrix, isolated arbitrary-precision tests, macro/consumer tests, diagnostic compile failures and the pinned zerx 3 differential fixture. [docs/tests.md](docs/tests.md) defines the verification contract.

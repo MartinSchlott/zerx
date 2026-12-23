@@ -63,6 +63,10 @@ pub(crate) struct Refinement {
 
 pub(crate) struct Modifiers {
     pub(crate) optional: bool,
+    /// Explicitly required by an imported document's `required` array. This
+    /// distinguishes a required+default imported field (absence stays an
+    /// error) from a defaulted builder field (absence inserts the default).
+    pub(crate) required: bool,
     pub(crate) nullable: bool,
     pub(crate) default: Option<ZerxValue>,
     pub(crate) description: Option<String>,
@@ -78,12 +82,16 @@ pub(crate) struct Modifiers {
     /// Set by builder payloads that cannot be represented shallowly; compile
     /// diagnoses the deferred defect instead of calling into a builder.
     pub(crate) defective: bool,
+    /// Non-progress cycle diagnostic path retained when import collapses a
+    /// nullable reference wrapper. It appends to the node's structural path.
+    pub(crate) cycle_path: Option<Vec<String>>,
 }
 
 impl Clone for Modifiers {
     fn clone(&self) -> Self {
         Modifiers {
             optional: self.optional,
+            required: self.required,
             nullable: self.nullable,
             default: self.default.clone(),
             description: self.description.clone(),
@@ -97,6 +105,7 @@ impl Clone for Modifiers {
             examples: self.examples.clone(),
             title: self.title.clone(),
             defective: self.defective,
+            cycle_path: self.cycle_path.clone(),
         }
     }
 }
@@ -105,6 +114,7 @@ impl Default for Modifiers {
     fn default() -> Self {
         Modifiers {
             optional: false,
+            required: false,
             nullable: false,
             default: None,
             description: None,
@@ -118,6 +128,7 @@ impl Default for Modifiers {
             examples: Vec::new(),
             title: None,
             defective: false,
+            cycle_path: None,
         }
     }
 }

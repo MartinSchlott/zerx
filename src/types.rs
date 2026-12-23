@@ -471,6 +471,7 @@ pub(crate) fn compare_numeric(a: &ZerxValue, b: &ZerxValue) -> Option<std::cmp::
 
 pub(crate) struct MinValue(pub(crate) NumberBound);
 pub(crate) struct MaxValue(pub(crate) NumberBound);
+pub(crate) struct IntValidator;
 
 impl Validator for MinValue {
     fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
@@ -539,6 +540,44 @@ impl Validator for MaxValue {
 
     fn accepts_nothing(&self) -> bool {
         matches!(self.0 .0, BoundRepr::Float(x) if x.is_nan() || x == f64::NEG_INFINITY)
+    }
+}
+
+impl Validator for IntValidator {
+    fn validate(&self, value: &ZerxValue) -> Result<(), ZerxError> {
+        match value {
+            ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_) => {
+                Ok(())
+            }
+            ZerxValue::F64(n) => {
+                if n.fract() == 0.0 {
+                    Ok(())
+                } else {
+                    Err(ZerxError::new(
+                        ErrorCode::NOT_INTEGER,
+                        "number is not an integer",
+                    ))
+                }
+            }
+            // The number type gate runs first; a non-number never reaches this
+            // validator in normal validation.
+            _ => Ok(()),
+        }
+    }
+
+    fn json_schema(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "type".to_owned(),
+            serde_json::Value::String("integer".to_owned()),
+        );
+        m
+    }
+
+    fn native_schema(&self) -> Option<ZerxValue> {
+        let mut m = crate::Map::new();
+        m.insert("type", ZerxValue::String("integer".to_owned()));
+        Some(ZerxValue::Object(m))
     }
 }
 
@@ -828,12 +867,14 @@ impl NumberSchema {
         self
     }
 
-    /// Select the integer value class: integer variants only. Integral `f64`
-    /// values are a different value class and do not satisfy it.
+    /// Require an integer value: integer variants and integral `f64` values.
     pub fn int(mut self) -> Self {
         if let SchemaKind::Number { integer } = &mut self.0.kind {
             *integer = true;
         }
+        // The validator runs in builder call order, as in zerx 3, so a bound
+        // added before `.int()` keeps its old precedence.
+        self.0.validators.push(Arc::new(IntValidator));
         self
     }
 }
@@ -1253,19 +1294,166 @@ pub(crate) fn discriminant_key(value: &ZerxValue) -> Option<DiscriminantKey> {
     }
 }
 
-pub(crate) fn literal_eq(value: &ZerxValue, constant: &ZerxValue) -> bool {
-    crate::value::value_eq(value, constant)
+// An argument-side integral float keys as its integer; schema-side float
+// literals stay non-keyable, matching zerx 3's key space.
+pub(crate) fn float_discriminant_key(value: f64) -> Option<DiscriminantKey> {
+    const TWO_POW_127: f64 = 170141183460469231731687303715884105728.0;
+    if value.is_finite() && value.fract() == 0.0 && (-TWO_POW_127..TWO_POW_127).contains(&value) {
+        Some(DiscriminantKey::Int(value as i128))
+    } else {
+        None
+    }
 }
 
-fn unique_hash(value: &ZerxValue, state: &std::collections::hash_map::RandomState) -> u64 {
+fn exact_integer_form(value: &ZerxValue) -> Option<(bool, u128)> {
+    match value {
+        ZerxValue::I64(n) => Some((*n < 0, u128::from(n.unsigned_abs()))),
+        ZerxValue::I128(n) => Some((*n < 0, n.unsigned_abs())),
+        ZerxValue::U64(n) => Some((false, u128::from(*n))),
+        ZerxValue::U128(n) => Some((false, *n)),
+        ZerxValue::F64(f) => {
+            const TWO_POW_128: f64 = 340282366920938463463374607431768211456.0;
+            if f.is_finite() && f.fract() == 0.0 && f.abs() < TWO_POW_128 {
+                Some((*f < 0.0, f.abs() as u128))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Schema literal equality: JSON Schema numbers compare by exact mathematical
+/// value across integer widths and integral floats. Rust `ZerxValue`
+/// `PartialEq`/`Hash` is a separate public contract and is not changed here.
+pub(crate) fn literal_eq(value: &ZerxValue, constant: &ZerxValue) -> bool {
+    let mut stack: Vec<(&ZerxValue, &ZerxValue)> = vec![(value, constant)];
+    while let Some((a, b)) = stack.pop() {
+        match (a, b) {
+            (ZerxValue::Array(x), ZerxValue::Array(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                for (xe, ye) in x.iter().zip(y.iter()) {
+                    stack.push((xe, ye));
+                }
+            }
+            (ZerxValue::Object(x), ZerxValue::Object(y)) => {
+                if x.len() != y.len() {
+                    return false;
+                }
+                for (key, xv) in x.iter() {
+                    match y.get(key) {
+                        Some(yv) => stack.push((xv, yv)),
+                        None => return false,
+                    }
+                }
+            }
+            (ZerxValue::F64(x), ZerxValue::F64(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            _ => match (exact_integer_form(a), exact_integer_form(b)) {
+                (Some(x), Some(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                _ => {
+                    if a != b {
+                        return false;
+                    }
+                }
+            },
+        }
+    }
+    true
+}
+
+// Elements are bucketed by a hash consistent with literal_eq: values it calls
+// equal hash equally. The hash descends at most UNIQUE_HASH_DEPTH levels so it
+// stays bounded even on deeply nested arbitrary inputs.
+const UNIQUE_HASH_DEPTH: usize = 32;
+
+fn unique_hash(
+    value: &ZerxValue,
+    depth: usize,
+    state: &std::collections::hash_map::RandomState,
+) -> u64 {
     let mut h = state.build_hasher();
-    crate::value::hash_value_bounded(value, 0, &mut h);
+    hash_value(value, depth, state, &mut h);
     h.finish()
+}
+
+fn hash_value(
+    value: &ZerxValue,
+    depth: usize,
+    state: &std::collections::hash_map::RandomState,
+    h: &mut impl Hasher,
+) {
+    use std::hash::Hash;
+    match value {
+        ZerxValue::Null => 0u8.hash(h),
+        ZerxValue::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        ZerxValue::I64(_)
+        | ZerxValue::U64(_)
+        | ZerxValue::I128(_)
+        | ZerxValue::U128(_)
+        | ZerxValue::F64(_) => {
+            2u8.hash(h);
+            match exact_integer_form(value) {
+                Some((negative, magnitude)) => {
+                    negative.hash(h);
+                    magnitude.hash(h);
+                }
+                None => {
+                    if let ZerxValue::F64(f) = value {
+                        f.to_bits().hash(h);
+                    }
+                }
+            }
+        }
+        ZerxValue::String(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        ZerxValue::Bytes(b) => {
+            4u8.hash(h);
+            b.hash(h);
+        }
+        ZerxValue::Array(a) => {
+            5u8.hash(h);
+            a.len().hash(h);
+            if depth < UNIQUE_HASH_DEPTH {
+                for item in a {
+                    unique_hash(item, depth + 1, state).hash(h);
+                }
+            }
+        }
+        ZerxValue::Object(map) => {
+            6u8.hash(h);
+            map.len().hash(h);
+            if depth < UNIQUE_HASH_DEPTH {
+                let mut combined = 0u64;
+                for (key, val) in map.iter() {
+                    let mut entry = state.build_hasher();
+                    key.hash(&mut entry);
+                    unique_hash(val, depth + 1, state).hash(&mut entry);
+                    combined = combined.wrapping_add(entry.finish());
+                }
+                combined.hash(h);
+            }
+        }
+    }
 }
 
 pub(crate) fn first_duplicate(items: &[ZerxValue]) -> Option<(usize, usize)> {
     let state = std::collections::hash_map::RandomState::new();
-    first_duplicate_with(items, |item| unique_hash(item, &state))
+    first_duplicate_with(items, |item| unique_hash(item, 0, &state))
 }
 
 fn first_duplicate_with<F: Fn(&ZerxValue) -> u64>(
@@ -1288,7 +1476,7 @@ fn first_duplicate_with<F: Fn(&ZerxValue) -> u64>(
 fn literal_descriptor(value: &ZerxValue) -> String {
     match value {
         ZerxValue::Bool(b) => b.to_string(),
-        ZerxValue::String(s) => format!("\"{s}\""),
+        ZerxValue::String(s) => format!("\"{}\"", s),
         ZerxValue::I64(n) => n.to_string(),
         ZerxValue::U64(n) => n.to_string(),
         ZerxValue::I128(n) => n.to_string(),
@@ -1348,20 +1536,6 @@ pub(crate) fn check_number(value: &ZerxValue) -> Result<(), ZerxError> {
         .expected("number")
         .received(type_tag(value))),
         _ => Err(type_mismatch("number", value)),
-    }
-}
-
-pub(crate) fn check_integer(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::I64(_) | ZerxValue::U64(_) | ZerxValue::I128(_) | ZerxValue::U128(_) => Ok(()),
-        _ => Err(type_mismatch("integer", value)),
-    }
-}
-
-pub(crate) fn check_float_class(value: &ZerxValue) -> Result<(), ZerxError> {
-    match value {
-        ZerxValue::F64(n) if n.is_finite() => Ok(()),
-        _ => Err(type_mismatch("number (float)", value)),
     }
 }
 
@@ -2299,7 +2473,12 @@ mod tests {
                 ErrorCode::ARRAY_NOT_UNIQUE
             );
         }
-        assert!(uniq(vec![ZerxValue::I64(1), ZerxValue::F64(1.0)]).is_ok());
+        assert_eq!(
+            uniq(vec![ZerxValue::I64(1), ZerxValue::F64(1.0)])
+                .unwrap_err()
+                .code,
+            ErrorCode::ARRAY_NOT_UNIQUE
+        );
         // Signed zeros are equal and duplicate; NaN never equals itself.
         assert_eq!(
             uniq(vec![ZerxValue::F64(-0.0), ZerxValue::F64(0.0)])
@@ -2431,11 +2610,14 @@ mod tests {
         assert_eq!(collide(&widths[1..]), Some((0, 1)));
         assert_eq!(collide(&widths[2..]), Some((0, 1)));
 
-        // Integer versus float are distinct; the integer pair still collides.
-        assert_eq!(collide(&[ZerxValue::I64(1), ZerxValue::F64(1.0)]), None);
+        // Integral float and integer are mathematically equal.
+        assert_eq!(
+            collide(&[ZerxValue::I64(1), ZerxValue::F64(1.0)]),
+            Some((0, 1))
+        );
         assert_eq!(
             collide(&[ZerxValue::F64(1.0), ZerxValue::I64(1), ZerxValue::I64(1)]),
-            Some((1, 2))
+            Some((0, 1))
         );
         assert_eq!(
             collide(&[ZerxValue::F64(-0.0), ZerxValue::I64(1), ZerxValue::F64(0.0)]),
@@ -2472,9 +2654,9 @@ mod tests {
             ZerxValue::U64(1),
             ZerxValue::I128(1),
         ];
-        assert_eq!(collide(&items), Some((0, 2)));
+        assert_eq!(collide(&items), Some((0, 1)));
         let items = [ZerxValue::F64(1.0), ZerxValue::I64(1), ZerxValue::U64(1)];
-        assert_eq!(collide(&items), Some((1, 2)));
+        assert_eq!(collide(&items), Some((0, 1)));
         // The public uniqueness validator uses the same collision-safe path.
         let dup = ZerxValue::Array(vec![ZerxValue::I64(1), ZerxValue::U128(1)]);
         assert_eq!(
@@ -2605,8 +2787,10 @@ mod tests {
             assert!(compiled.check(&input(k.clone())).is_ok(), "{k:?}");
             assert!(compiled.parse(input(k)).is_ok());
         }
+        // An integral float keys as its integer, matching zerx 3.
+        assert!(compiled.check(&input(ZerxValue::F64(-1.0))).is_ok());
+        assert!(compiled.parse(input(ZerxValue::F64(-1.0))).is_ok());
         for k in [
-            ZerxValue::F64(-1.0),
             ZerxValue::F64(u64::MAX as f64),
             ZerxValue::F64(1.5),
             ZerxValue::F64(f64::NAN),

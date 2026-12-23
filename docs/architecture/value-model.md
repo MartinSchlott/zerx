@@ -72,7 +72,7 @@ None.
 
 ### Equality and ordered-map access
 
-- `PartialEq` for values and maps MUST use the same semantic comparison as literal, const, enum and uniqueness validation.
+- `PartialEq` for values and maps MUST retain their Rust semantic comparison independently of schema membership and uniqueness.
 - Integer variants MUST compare by exact mathematical value across widths and signs; integers MUST NOT equal floats.
 - Floating equality MUST equate signed zeros and MUST leave NaN unequal to every value; values and maps MUST NOT implement `Eq`.
 - Bytes MUST compare by content and remain distinct from strings and arrays.

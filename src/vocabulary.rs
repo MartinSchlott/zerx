@@ -244,6 +244,8 @@ struct VocabInner {
     /// reuse a removed built-in name and a second restriction still recognizes
     /// the name as known.
     known_formats: HashSet<String>,
+    keywords_unrestricted: bool,
+    formats_unrestricted: bool,
 }
 
 /// An immutable schema vocabulary. Clones share the same definition; every
@@ -273,6 +275,8 @@ impl Vocabulary {
                 keywords: KNOWN_KEYWORDS.iter().map(|s| (*s).to_owned()).collect(),
                 formats,
                 known_formats,
+                keywords_unrestricted: true,
+                formats_unrestricted: true,
             }),
         }
     }
@@ -299,6 +303,8 @@ impl Vocabulary {
             keywords: self.inner.keywords.clone(),
             formats: self.inner.formats.clone(),
             known_formats: self.inner.known_formats.clone(),
+            keywords_unrestricted: self.inner.keywords_unrestricted,
+            formats_unrestricted: self.inner.formats_unrestricted,
         };
         // Keep the immutable-value contract explicit even though the fields
         // are owned here; a later extension must not mutate a shared parent.
@@ -336,6 +342,8 @@ impl Vocabulary {
                 keywords,
                 formats: self.inner.formats.clone(),
                 known_formats: self.inner.known_formats.clone(),
+                keywords_unrestricted: false,
+                formats_unrestricted: self.inner.formats_unrestricted,
             }),
         })
     }
@@ -369,6 +377,8 @@ impl Vocabulary {
                 keywords: self.inner.keywords.clone(),
                 formats,
                 known_formats: self.inner.known_formats.clone(),
+                keywords_unrestricted: self.inner.keywords_unrestricted,
+                formats_unrestricted: false,
             }),
         })
     }
@@ -409,6 +419,8 @@ impl Vocabulary {
                 keywords: self.inner.keywords.clone(),
                 formats,
                 known_formats,
+                keywords_unrestricted: self.inner.keywords_unrestricted,
+                formats_unrestricted: self.inner.formats_unrestricted,
             }),
         })
     }
@@ -427,6 +439,9 @@ impl Vocabulary {
     }
 
     pub(crate) fn allows_keyword(&self, keyword: &str) -> bool {
+        if self.inner.keywords_unrestricted {
+            return true;
+        }
         if let Some(suffix) = keyword.strip_prefix("x-") {
             if is_known_keyword(suffix) {
                 return self.inner.keywords.contains(suffix);
@@ -437,7 +452,7 @@ impl Vocabulary {
     }
 
     pub(crate) fn allows_format(&self, name: &str) -> bool {
-        self.inner.formats.contains_key(name)
+        self.inner.formats_unrestricted || self.inner.formats.contains_key(name)
     }
 
     pub(crate) fn format_entry(&self, name: &str) -> Option<&FormatEntry> {

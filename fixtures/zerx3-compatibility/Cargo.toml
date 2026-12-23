@@ -1,0 +1,17 @@
+[package]
+name = "zerx3-compatibility"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Differential fixture comparing zerx 4 against the pinned zerx 3 oracle."
+
+[workspace]
+
+[features]
+lua = []
+
+[dependencies]
+zerx3 = { package = "zerx", path = "../../.worktrees/zerx3-oracle", features = ["lua"] }
+zerx4 = { package = "zerx", path = "../..", features = ["lua"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.150", features = ["float_roundtrip"] }

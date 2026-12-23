@@ -58,10 +58,11 @@ None.
 - Shared-owner conversion MUST attempt ownership recovery and MAY copy when another owner remains.
 - Ordinary owned conversion MUST NOT require the borrowing helper unless shared ownership requires its fallback.
 - Numeric conversion MUST reuse the serde bridge's exact conversion rules rather than define a second numeric policy.
-- Integer descriptions MUST retain exact bounds and integer class; float descriptions MUST admit numbers while exposing exact representability gaps.
+- Integer descriptions MUST retain exact bounds and accept mathematical integers; float descriptions MUST admit numbers while exposing exact representability gaps.
 - Nonfinite numeric output MUST be refused.
 - Standalone Option MUST be nullable; field hooks MUST describe its inner schema, omit None, read absence as None and convert present values through the inner type.
 - Field behavior MUST be trait-driven, including aliases, rather than inferred from macro syntax.
+- Struct descriptions MUST state closed additional properties explicitly; map descriptions MUST retain schema-valued extras.
 - Nested Option, skipped data and unordered collection order MUST NOT carry a universal Rust roundtrip guarantee.
 - Bytes MUST represent a buffer; Vec of bytes MUST remain an integer array with byte bounds.
 - Unit MUST represent null; Ignored MUST accept any input through FromZerx only.

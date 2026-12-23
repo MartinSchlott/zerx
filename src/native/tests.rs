@@ -178,10 +178,14 @@ fn integer_signedness_and_overflow_refusals_match_b2() {
     assert_eq!(u8::from_zerx(ZerxValue::F64(255.0)).unwrap(), 255);
     let error = i64::from_zerx(ZerxValue::F64(1.5)).unwrap_err();
     assert_eq!(error.code, ErrorCode::DESERIALIZATION_FAILED);
-    // Strict integer class schemas do not accept floats even when exact; this
-    // is the documented narrower direction of Describe schemas.
+    // Integer class schemas accept integral floats exactly as zerx 3 did;
+    // a fractional float reports not_integer.
     let integer_schema = compile_schema::<i64>();
-    assert!(integer_schema.check(&ZerxValue::F64(1.0)).is_err());
+    assert!(integer_schema.check(&ZerxValue::F64(1.0)).is_ok());
+    assert_eq!(
+        integer_schema.check(&ZerxValue::F64(1.5)).unwrap_err().code,
+        ErrorCode::NOT_INTEGER
+    );
     assert!(integer_schema.check(&ZerxValue::I64(1)).is_ok());
 }
 
@@ -1491,8 +1495,12 @@ fn consistency_helper_reports_describe_import_and_compile_stages() {
     impl Describe for CompileFailure {
         fn describe(_ctx: &mut DescribeContext) -> Result<ZerxValue, ZerxError> {
             let mut map = Map::new();
-            map.insert("type", ZerxValue::String("integer".into()));
-            map.insert("default", ZerxValue::String("invalid".into()));
+            let mut defs = Map::new();
+            let mut cycle = Map::new();
+            cycle.insert("$ref", ZerxValue::String("#/$defs/loop".into()));
+            defs.insert("loop", ZerxValue::Object(cycle));
+            map.insert("$defs", ZerxValue::Object(defs));
+            map.insert("$ref", ZerxValue::String("#/$defs/loop".into()));
             Ok(ZerxValue::Object(map))
         }
         fn schema_identity() -> SchemaIdentity {
@@ -1511,7 +1519,7 @@ fn consistency_helper_reports_describe_import_and_compile_stages() {
     }
     let error = consistency_check(CompileFailure).unwrap_err();
     assert_eq!(error.stage, ConsistencyStage::Compile);
-    assert_eq!(error.error.code, ErrorCode::COMPILE_INVALID);
+    assert_eq!(error.error.code, ErrorCode::NON_PROGRESS_CYCLE);
 }
 
 #[test]

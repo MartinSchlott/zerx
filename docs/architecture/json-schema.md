@@ -24,6 +24,8 @@
 ## External Contracts
 
 - Native and JSON import MUST return builders for explicit compilation.
+- JSON import, validation and export MUST preserve accepted zerx 3 schema behavior, subject to retained lossless export and correctness guarantees.
+- Newly representable schemas MUST follow JSON Schema 2020-12 except that absent additionalProperties remains closed.
 - Native export MUST retain representable document fidelity; JSON export MUST fail on loss.
 
 ## External Services
@@ -41,10 +43,12 @@ None.
 - Native documents MUST preserve integer classes, full-range exact bounds, bytes and every examples entry.
 - Representable documents MUST reach an export/import/compile/export representation-identical fixpoint after stable definition naming.
 - Runtime refine predicates and caller stripping MUST remain outside export fidelity.
-- JSON export MUST refuse bytes, out-of-range integers, nonfinite payload floats and every other loss instead of substituting null or false payloads.
+- JSON export MUST refuse bytes in literal, default and example payloads, out-of-range integers, nonfinite payload floats and every other payload loss.
+- Buffer schemas MUST retain the string type and buffer format marker; exporting the schema MUST NOT be confused with exporting a bytes payload.
 - JSON payload conversion MUST use the same correctly rounded number interpretation as the serde bridge in both feature graphs.
 - Finite float bounds MUST mean the already parsed exact f64 value, without recovery of original decimal precision or arbitrary-precision meaning through f64.
-- Integral float bounds MUST retain their float representation; exact integer bounds MUST NOT be rounded through floats.
+- Native float bounds MUST retain their representation; JSON integer-schema bounds MUST use the integer encoding preserved from zerx 3.
+- Exact integer bounds MUST NOT be rounded through floats.
 - Bare-negative-zero loss and unchecked noncanonical integer lexemes from upstream AP Numbers MUST remain documented limitations.
 - Export MUST merge kind contributions, validator contributions, modifier annotations and nonreserved metadata in that precedence order.
 - Repeated bound contributions MUST retain the strictest bound.
@@ -57,11 +61,16 @@ None.
 - Document graphs MAY remain unresolved at import; compile MUST reject invalid references and non-progress cycles before execution.
 - Nullable Any/Json MUST retain the exported null-alternative wrapper; document-storage shortcuts MUST NOT discard annotations or intrinsic kind markers.
 - Bare-ref-plus-null anyOf MUST retain its source union representation so diagnostic paths and native fixpoints remain source-faithful.
-- Required membership MUST be independent of default annotations; required plus default MUST import legally and remain required.
+- Explicit imported required membership MUST remain required even with a default.
+- Defaulted builder fields MUST be omitted from required without needing optional.
+- Invalid defaults MUST survive import and compilation and fail only when inserted by parse.
 - Properties MUST coexist with schema-valued extras; prefixItems MUST coexist with typed/open/closed rest.
 - Without prefixItems, absent items MUST admit domain-valid array elements.
-- With prefixItems present, including an empty prefix, absent items MUST close the rest as a deliberate narrowing relative to JSON Schema.
+- With prefixItems present, including an empty prefix, absent items MUST leave the rest open.
+- JSON import of prefixItems with items:false MUST retain zerx 3 exact tuple length for previously accepted shapes.
+- Native import MUST preserve represented closed arrays that permit shorter prefixes; explicit tuple bounds MUST retain exact length.
 - Closed arrays without a prefix MUST export explicit items:false.
+- Open array rest MUST export as an empty schema.
 - All examples and supported annotations MUST reconstruct without dropping entries.
 - Import MUST guard raw document depth before cloning/walking, including unused definitions and embedded payloads.
 - Raw document depth MUST be limited to 400 levels; schema/reference traversal and payload depth MUST retain their separate guards.
@@ -70,14 +79,15 @@ None.
 
 - Vocabulary MUST be an immutable owned value carried by import options and compiled arenas, without global registries.
 - Restrictions MUST intersect permissions for types, keywords and formats without redefining their semantics.
-- Standard vocabulary MUST reject unknown keywords and formats, including unknown x-prefixed formats.
-- Supported annotations and x-prefixed annotation keys MAY pass; forbidden assertion keywords MUST NOT bypass restriction through x-prefixes.
+- Default vocabulary MUST retain unknown annotation keywords and formats without introducing assertions.
+- Explicit caller vocabulary restrictions MAY refuse types, keywords or formats.
+- Supported and unknown annotations MUST preserve zerx 3 import/export handling; recognized unsupported assertion keywords MUST remain refused.
 - Property names and literal payload keys MUST NOT be interpreted as schema keywords.
 - Vocabulary checks MUST scan every schema position, including unused definitions.
 - Admitted-domain checks MUST cover descendants even under Any and implicit open extras/items.
 - Restricted-domain checks MUST bound caller-built container nesting without native recursion and return fatal `PARSE_DEPTH_EXCEEDED` on exhaustion.
 - Registered format predicates MUST be pure Send+Sync checks bound to strings or bytes; existing meanings MUST NOT be replaced.
-- Kind markers MUST retain fixed meaning; float MUST denote a numeric class rather than a user callback.
+- Special-type format markers MUST retain zerx 3 meaning; the float format modifier MUST remain an annotation rather than a numeric class.
 - Caller strip disposition MUST remain nonserialized, affect parse only for closed extras and be supplied anew on import.
 - Forbidden schema keywords MUST remain refused even with strip disposition enabled.
 
@@ -99,3 +109,4 @@ None.
 - `D-import-caller-disposition`
 - `D-import-fail-closed`
 - `D-result-only-lossless-export`
+- `D-zerx3-schema-behavior`

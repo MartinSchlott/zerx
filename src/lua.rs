@@ -726,7 +726,9 @@ fn lua_discriminant_map(lua: &LuaValue) -> (Option<DiscriminantKey>, ZerxValue) 
             ),
             Err(_) => (None, ZerxValue::Null),
         },
-        LuaValue::Float(_) => (None, ZerxValue::Null),
+        // An integral float keys as its integer; Table, Nil, non-integral
+        // floats and non-UTF-8 Bytes are non-keyable. Null is the sentinel.
+        LuaValue::Float(f) => (crate::types::float_discriminant_key(*f), ZerxValue::Null),
         _ => (None, ZerxValue::Null),
     }
 }
@@ -1015,14 +1017,11 @@ mod tests {
     }
 
     #[test]
-    fn unique_items_separates_integer_and_float_classes() {
+    fn unique_items_rejects_integer_and_float_duplicates() {
         let schema: Schema = array(number()).unique_items().into();
-        let distinct = table(vec![LuaValue::Integer(1), LuaValue::Float(1.0)], vec![]);
-        let out = schema.compile().unwrap().validate_lua(&distinct).unwrap();
-        assert!(out.is_identical(&ZerxValue::Array(vec![
-            ZerxValue::I64(1),
-            ZerxValue::F64(1.0),
-        ])));
+        let t = table(vec![LuaValue::Integer(1), LuaValue::Float(1.0)], vec![]);
+        let err = schema.compile().unwrap().validate_lua(&t).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ARRAY_NOT_UNIQUE);
 
         let duplicate = table(vec![LuaValue::Float(1.0), LuaValue::Float(1.0)], vec![]);
         let err = schema
@@ -1302,7 +1301,7 @@ mod tests {
             .unwrap()
             .validate_lua(&LuaValue::Float(1.5))
             .unwrap_err();
-        assert_eq!(err.code, ErrorCode::TYPE_MISMATCH);
+        assert_eq!(err.code, ErrorCode::NOT_INTEGER);
     }
 
     #[test]
@@ -1655,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn discriminated_union_float_discriminator_is_invalid() {
+    fn discriminated_union_integral_float_discriminator() {
         let schema: Schema = discriminated_union(
             "code",
             [
@@ -1665,8 +1664,20 @@ mod tests {
         )
         .into();
 
-        // Every Lua float is non-keyable: no integral float reaches a branch.
-        for f in [1.0, 2.0, 3.0, 1.5] {
+        let t = table(
+            vec![],
+            vec![
+                (LuaValue::Bytes(b"code".to_vec()), LuaValue::Float(1.0)),
+                hash_entry("msg", bytes(b"ok")),
+            ],
+        );
+        let result = schema.compile().unwrap().validate_lua(&t).unwrap();
+        let mut expected = crate::Map::new();
+        expected.insert("code", ZerxValue::F64(1.0));
+        expected.insert("msg", ZerxValue::String("ok".to_string()));
+        assert!(result.is_identical(&ZerxValue::Object(expected)));
+
+        for f in [3.0, 1.5] {
             let t = table(
                 vec![],
                 vec![

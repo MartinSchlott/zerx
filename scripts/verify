@@ -34,6 +34,7 @@ Usage:
   scripts/verify derive-macro         # proc-macro crate unit tests
   scripts/verify derive-consumer      # positive downstream derive consumer fixture
   scripts/verify derive-compile-fail  # diagnostic-checked compile-fail fixtures
+  scripts/verify zerx3-compatibility  # differential fixture against pinned zerx 3 oracle
 EOF
 }
 
@@ -280,6 +281,7 @@ gate_display() {
   derive-macro) echo "derive macro" ;;
   derive-consumer) echo "derive consumer" ;;
   derive-compile-fail) echo "derive compile-fail" ;;
+  zerx3-compatibility) echo "zerx3 compatibility" ;;
   *) echo "$1" ;;
   esac
 }
@@ -349,6 +351,7 @@ gate_target_dir() {
   derive-macro) echo "${CARGO_OUTPUT_DIR}/verify/derive-macro" ;;
   derive-consumer) echo "${CARGO_OUTPUT_DIR}/verify/derive-consumer" ;;
   derive-compile-fail) echo "${CARGO_OUTPUT_DIR}/verify/derive-compile-fail" ;;
+  zerx3-compatibility) echo "${CARGO_OUTPUT_DIR}/verify/zerx3-compat" ;;
   *) echo "${CARGO_OUTPUT_DIR}/verify/lua" ;;
   esac
 }
@@ -370,10 +373,10 @@ run_gate() {
   target_dir=$(gate_target_dir "$gate_id")
   case "$gate_id" in
   fmt)
-    cmd=(bash -c 'cargo fmt --all -- --check && cargo fmt --manifest-path zerx-derive/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/derive-consumer/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/derive-compile-fail/Cargo.toml --all -- --check')
+    cmd=(bash -c 'cargo fmt --all -- --check && cargo fmt --manifest-path zerx-derive/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/derive-consumer/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/derive-compile-fail/Cargo.toml --all -- --check && cargo fmt --manifest-path fixtures/zerx3-compatibility/Cargo.toml --all -- --check')
     ;;
   lint)
-    cmd=(bash -c 'cargo clippy --all-features --all-targets -- -D warnings && cargo clippy --manifest-path zerx-derive/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all-features --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/derive-consumer/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/derive-compile-fail/Cargo.toml --all-targets -- -D warnings')
+    cmd=(bash -c 'cargo clippy --all-features --all-targets -- -D warnings && cargo clippy --manifest-path zerx-derive/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/json-schema-arbitrary-precision/Cargo.toml --all-features --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/derive-consumer/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/derive-compile-fail/Cargo.toml --all-targets -- -D warnings && cargo clippy --manifest-path fixtures/zerx3-compatibility/Cargo.toml --all-targets -- -D warnings')
     ;;
   test)
     cmd=(cargo test --lib --all-features)
@@ -409,6 +412,9 @@ run_gate() {
     ;;
   derive-compile-fail)
     cmd=(cargo run --manifest-path fixtures/derive-compile-fail/Cargo.toml)
+    ;;
+  zerx3-compatibility)
+    cmd=(bash -c 'bash fixtures/zerx3-compatibility/prepare-oracle.sh && cargo run --manifest-path fixtures/zerx3-compatibility/Cargo.toml')
     ;;
   esac
 
@@ -544,7 +550,7 @@ filter=""
 case "$1" in
 all)
   [ "$argc" -eq 1 ] || fail_usage "'all' does not accept extra arguments"
-  gates_to_run="fmt lint test test-core test-lua test-derive import-ap import-ap-derive-off api derive-macro derive-consumer derive-compile-fail"
+  gates_to_run="fmt lint test test-core test-lua test-derive import-ap import-ap-derive-off api derive-macro derive-consumer derive-compile-fail zerx3-compatibility"
   ;;
 fmt)
   [ "$argc" -eq 1 ] || fail_usage "'fmt' does not accept extra arguments"
@@ -594,6 +600,10 @@ derive-consumer)
 derive-compile-fail)
   [ "$argc" -eq 1 ] || fail_usage "'derive-compile-fail' does not accept extra arguments"
   gates_to_run="derive-compile-fail"
+  ;;
+zerx3-compatibility)
+  [ "$argc" -eq 1 ] || fail_usage "'zerx3-compatibility' does not accept extra arguments"
+  gates_to_run="zerx3-compatibility"
   ;;
 api)
   if [ "$argc" -eq 1 ]; then

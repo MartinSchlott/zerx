@@ -2,7 +2,7 @@
 // everywhere would worsen ergonomics for callers who always handle the Ok path.
 #![allow(clippy::result_large_err)]
 
-use crate::document::{from_value_schema_with, json_document_to_zerx};
+use crate::document::{from_value_schema_legacy_with, json_document_to_zerx};
 use crate::schema::MAX_IMPORT_DOCUMENT_DEPTH;
 use crate::{ErrorCode, ImportOptions, Schema, ZerxError};
 
@@ -53,7 +53,7 @@ pub fn from_json_schema_with(
         ));
     }
     let native = json_document_to_zerx(value)?;
-    let result = from_value_schema_with(&native, opts);
+    let result = from_value_schema_legacy_with(&native, opts);
     crate::value::dispose(native);
     result
 }

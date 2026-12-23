@@ -104,7 +104,6 @@ const RESERVED: &[&str] = &[
     "minProperties",
     "maxProperties",
     "unevaluatedProperties",
-    "nullable",
 ];
 
 fn is_reserved(key: &str) -> bool {
@@ -197,7 +196,10 @@ fn merge_contribution(map: &mut Map, key: String, value: ZerxValue) -> Result<bo
     // Reserved structural/annotation keys never come from a validator
     // contribution; a malformed contribution fails closed.
     if is_validator_reserved(&key) {
-        return Ok(false);
+        // Base structure owns reserved keys; an IntValidator fragment's
+        // `type: integer` is redundant with the integer base and does not make
+        // the export unrepresentable.
+        return Ok(true);
     }
     if let Some(existing) = map.get(&key).cloned() {
         match key.as_str() {
@@ -288,6 +290,7 @@ fn base_export_map(
     arena: &crate::compiled::Arena,
     node: &Node,
     mut children: std::vec::IntoIter<ZerxValue>,
+    def_names: &HashMap<NodeId, String>,
 ) -> Result<Map, ZerxError> {
     let child = |children: &mut std::vec::IntoIter<ZerxValue>| {
         children.next().expect("compiled export child value")
@@ -333,7 +336,10 @@ fn base_export_map(
             let mut required = Vec::new();
             for (name, id) in &obj.shape {
                 props.insert(name.clone(), child(&mut children));
-                if !obj.all_optional && !arena.nodes[*id].modifiers.optional {
+                let field = &arena.nodes[*id].modifiers;
+                let is_required = field.required
+                    || (!obj.all_optional && !field.optional && field.default.is_none());
+                if is_required {
                     required.push(ZerxValue::String(name.clone()));
                 }
             }
@@ -364,7 +370,8 @@ fn base_export_map(
             }
             let rest = match &array.rest {
                 CompiledRest::Closed => ZerxValue::Bool(false),
-                CompiledRest::Open => ZerxValue::Bool(true),
+                // Old exporter emits the empty schema for an open array tail.
+                CompiledRest::Open => ZerxValue::Object(Map::new()),
                 CompiledRest::Schema(_) => child(&mut children),
             };
             m.insert("items", rest);
@@ -454,10 +461,12 @@ fn base_export_map(
             m.insert("format", ZerxValue::String("jsonschema".into()));
         }
         NodeKind::Ref(target) => {
-            let name = arena
-                .def_name(*target)
+            let name = def_names
+                .get(target)
+                .cloned()
+                .or_else(|| arena.def_name(*target).map(str::to_owned))
                 .expect("compiled refs always target a named definition");
-            m.insert("$ref", ZerxValue::String(ref_string(name)));
+            m.insert("$ref", ZerxValue::String(ref_string(&name)));
         }
     }
     Ok(m)
@@ -533,10 +542,12 @@ fn finish_export_value(
             // preserves every runtime constraint in an expressible document.
             // A checked format modifier that differs from another checked
             // format has no single-key representation and stays fail-closed.
-            let annotation_only = arena
-                .vocabulary
-                .format_entry(format.as_str())
-                .is_some_and(|entry| entry.builtin == BuiltinFormat::None && entry.check.is_none());
+            let annotation_only = match arena.vocabulary.format_entry(format.as_str()) {
+                // An unregistered format is accepted permissively and carries
+                // no runtime check, like an annotation-only builtin.
+                None => true,
+                Some(entry) => entry.builtin == BuiltinFormat::None && entry.check.is_none(),
+            };
             match base_format {
                 Some(existing) if existing == format => {}
                 Some(_) if base_is_marker => {
@@ -604,6 +615,7 @@ fn export_node_value(
     arena: &crate::compiled::Arena,
     id: NodeId,
     dialect: Option<&str>,
+    def_names: &HashMap<NodeId, String>,
 ) -> Result<ZerxValue, ZerxError> {
     enum Frame {
         Enter(NodeId),
@@ -626,7 +638,7 @@ fn export_node_value(
                 let count = export_child_ids(node).len();
                 let start = results.len().saturating_sub(count);
                 let values: Vec<ZerxValue> = results.drain(start..).collect();
-                let base = base_export_map(arena, node, values.into_iter())?;
+                let base = base_export_map(arena, node, values.into_iter(), def_names)?;
                 let value = finish_export_value(arena, node, base, dialect)?;
                 results.push(value);
             }
@@ -642,13 +654,51 @@ fn export_node_value(
 
 fn export_native(compiled: &CompiledSchema, opts: &ExportOptions) -> Result<ZerxValue, ZerxError> {
     let arena = compiled.arena();
-    let mut root = export_node_value(arena, arena.root, None)?;
-    if !arena.defs.is_empty() {
+    // Old zerx 3 assigns definition names S1, S2, ... at first encounter in
+    // export traversal; the same old lazy graph emits only referenced
+    // definitions and preserves pre-order placeholder positions for cycles.
+    let mut def_names: HashMap<NodeId, String> = HashMap::new();
+    let mut def_order: Vec<NodeId> = Vec::new();
+    let mut seq = 0usize;
+    let mut seen_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    let mut stack: Vec<NodeId> = vec![arena.root];
+    while let Some(id) = stack.pop() {
+        // A node already visited cannot lead to a new definition through the
+        // same graph shape; refs still check the definition map first.
+        if !seen_nodes.insert(id) {
+            // A repeated non-ref path is naturally shared and old export would
+            // export it inline each time; its ref targets are already mapped.
+            if !matches!(arena.node(id).kind, NodeKind::Ref(_)) {
+                continue;
+            }
+        }
+        let node = arena.node(id);
+        if let NodeKind::Ref(target) = node.kind {
+            if let std::collections::hash_map::Entry::Vacant(entry) = def_names.entry(target) {
+                seq += 1;
+                entry.insert(format!("S{seq}"));
+                def_order.push(target);
+                stack.push(target);
+            }
+            continue;
+        }
+        let children = export_child_ids(node);
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+
+    let mut root = export_node_value(arena, arena.root, None, &def_names)?;
+    if !def_order.is_empty() {
         if let ZerxValue::Object(ref mut map) = root {
             let mut defs_map = Map::new();
-            for (name, id) in &arena.defs {
-                let doc = export_node_value(arena, *id, None)?;
-                defs_map.insert(name.clone(), doc);
+            for id in &def_order {
+                let name = def_names
+                    .get(id)
+                    .expect("assigned definition has an export name")
+                    .clone();
+                let doc = export_node_value(arena, *id, None, &def_names)?;
+                defs_map.insert(name, doc);
             }
             map.insert("$defs", ZerxValue::Object(defs_map));
         }
@@ -667,6 +717,51 @@ fn export_native(compiled: &CompiledSchema, opts: &ExportOptions) -> Result<Zerx
 
 fn export_error(message: impl Into<String>, path: &[String]) -> ZerxError {
     ZerxError::new(ErrorCode::EXPORT_UNSUPPORTED, message).at(path.to_vec())
+}
+
+// On an integer node an integral float bound is an exact integer: the old
+// exporter wrote it as a JSON integer, because old import refuses float
+// literals of magnitude 2^53 or more on integer nodes. Keep that rule for
+// JSON export while native export retains exact numeric classes/bits.
+fn integral_float_as_integer(v: &serde_json::Value) -> Option<serde_json::Value> {
+    let n = v.as_number()?;
+    if n.is_i64() || n.is_u64() {
+        return None;
+    }
+    let f = n.as_f64()?;
+    if f.fract() != 0.0 {
+        return None;
+    }
+    if (-9_223_372_036_854_775_808.0..0.0).contains(&f) {
+        Some(serde_json::Value::from(f as i64))
+    } else if (0.0..18_446_744_073_709_551_616.0).contains(&f) {
+        Some(serde_json::Value::from(f as u64))
+    } else {
+        None
+    }
+}
+
+fn convert_integer_bounds(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                convert_integer_bounds(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(serde_json::Value::as_str) == Some("integer") {
+                for key in ["minimum", "maximum"] {
+                    if let Some(converted) = map.get(key).and_then(integral_float_as_integer) {
+                        map.insert(key.to_owned(), converted);
+                    }
+                }
+            }
+            for item in map.values_mut() {
+                convert_integer_bounds(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn to_json_lossless(value: &ZerxValue, path: &[String]) -> Result<serde_json::Value, ZerxError> {
@@ -779,7 +874,9 @@ impl CompiledSchema {
     ) -> Result<serde_json::Value, ZerxError> {
         let native = export_native(self, opts)?;
         let path = Vec::new();
-        to_json_lossless(&native, &path)
+        let mut json = to_json_lossless(&native, &path)?;
+        convert_integer_bounds(&mut json);
+        Ok(json)
     }
 
     #[cfg(feature = "lua")]
@@ -1713,9 +1810,16 @@ enum ImportPhase {
     Lookup,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportMode {
+    Native,
+    LegacyJson,
+}
+
 struct ImportContext {
     defs: HashSet<String>,
     strip_unknown: bool,
+    mode: ImportMode,
     depth: Cell<usize>,
     phase: Cell<ImportPhase>,
     records: RefCell<Vec<(Vec<String>, usize)>>,
@@ -2063,18 +2167,18 @@ fn import_nullable_collapse_step(
                 let mut child_path = path.to_vec();
                 child_path.push("anyOf".to_owned());
                 child_path.push(other_i.to_string());
-                let other = import_value(&any_of_arr[other_i], ctx, &child_path)?;
-                // Keep `anyOf: [$ref, null]` as a union when the other
-                // member is a reference so non-progressing cycle diagnostics
-                // retain the source `anyOf` branch path (old semantics);
-                // runtime validation and nullable acceptance are unchanged.
-                if matches!(other.kind, SchemaKind::Reference(_)) {
-                    return Ok(());
-                }
+                let mut other = import_value(&any_of_arr[other_i], ctx, &child_path)?;
                 if let Some(outer) = spec {
                     for (i, member) in any_of_arr.iter().enumerate() {
                         ensure_member_within(member, &outer, "anyOf", i, path)?;
                     }
+                }
+                if matches!(other.kind, SchemaKind::Reference(_)) {
+                    // Old import collapsed a nullable reference wrapper. Keep
+                    // the source anyOf branch path for retained 4 cycle
+                    // diagnostics while exporting the old nullable shape.
+                    other.modifiers.cycle_path =
+                        Some(vec!["anyOf".to_owned(), other_i.to_string()]);
                 }
                 *base = Some(other.nullable());
                 consumed.insert("anyOf".to_owned());
@@ -2407,6 +2511,46 @@ fn import_string_validators(
     Ok(sb)
 }
 
+// Old zerx 3 imported a number-node bound as an f64 below the exact 2^53
+// threshold, so JSON integer and float spellings export with the old f64
+// representation. Large bounds (refused by old on number nodes) retain the
+// 4 exact integer representation.
+fn import_number_bound(raw: &ZerxValue, _path: &[String]) -> Option<crate::NumberBound> {
+    const LIMIT: u128 = 1u128 << 53;
+    match raw {
+        ZerxValue::I64(n) => {
+            if (*n as i128).unsigned_abs() >= LIMIT {
+                bound_from_zerx(raw)
+            } else {
+                Some(crate::NumberBound::from(*n as f64))
+            }
+        }
+        ZerxValue::U64(n) => {
+            if u128::from(*n) >= LIMIT {
+                bound_from_zerx(raw)
+            } else {
+                Some(crate::NumberBound::from(*n as f64))
+            }
+        }
+        ZerxValue::I128(n) => {
+            if n.unsigned_abs() >= LIMIT {
+                bound_from_zerx(raw)
+            } else {
+                Some(crate::NumberBound::from(*n as f64))
+            }
+        }
+        ZerxValue::U128(n) => {
+            if *n >= LIMIT {
+                bound_from_zerx(raw)
+            } else {
+                Some(crate::NumberBound::from(*n as f64))
+            }
+        }
+        ZerxValue::F64(_) => bound_from_zerx(raw),
+        _ => None,
+    }
+}
+
 fn import_type_step(
     obj: &Map,
     spec: Option<TypeSpec>,
@@ -2422,8 +2566,10 @@ fn import_type_step(
             TypeName::String => {
                 let mut sb = import_string_validators(obj, path, consumed)?;
                 if let Some(f) = fmt {
-                    if matches!(f, "email" | "uuid") {
-                        sb = sb.format(f);
+                    if f == "email" {
+                        sb = sb.email();
+                    } else if f == "uuid" {
+                        sb = sb.uuid();
                     }
                 }
                 *base = Some(sb.into());
@@ -2431,7 +2577,7 @@ fn import_type_step(
             TypeName::Number => {
                 let mut nb = crate::number();
                 if let Some(raw) = obj.get("minimum") {
-                    let bound = bound_from_zerx(raw).ok_or_else(|| {
+                    let bound = import_number_bound(raw, path).ok_or_else(|| {
                         type_error(
                             path,
                             ErrorCode::IMPORT_MALFORMED,
@@ -2442,7 +2588,7 @@ fn import_type_step(
                     consumed.insert("minimum".to_owned());
                 }
                 if let Some(raw) = obj.get("maximum") {
-                    let bound = bound_from_zerx(raw).ok_or_else(|| {
+                    let bound = import_number_bound(raw, path).ok_or_else(|| {
                         type_error(
                             path,
                             ErrorCode::IMPORT_MALFORMED,
@@ -2505,11 +2651,10 @@ fn array_rest_from_items(
     ctx: &ImportContext,
     path: &[String],
 ) -> Result<ArrayRest, ZerxError> {
+    let _ = has_prefix;
     match obj.get("items") {
-        // A bare array without `items` is open; the compiled vocabulary still
-        // domain-restricts each element. An explicitly present prefix keeps
-        // the absent-items closure, including an empty prefix array.
-        None if has_prefix => Ok(ArrayRest::Closed),
+        // Absent items is open in 2020-12, including after a prefixItems array
+        // (an old-import refusal, retained as 4 standard semantics).
         None => Ok(ArrayRest::Open),
         Some(ZerxValue::Bool(false)) => Ok(ArrayRest::Closed),
         Some(ZerxValue::Bool(true)) => Ok(ArrayRest::Open),
@@ -2589,7 +2734,20 @@ fn import_array_type(
         }
         consumed.insert("prefixItems".to_owned());
         let n = items.len();
-        if matches!(rest, ArrayRest::Closed) && min == Some(n) && max == Some(n) {
+        // Closed prefixItems with compatible bounds is the old closed tuple,
+        // exact length and tuple_length_mismatch, including omitted min/max or
+        // bracketing values inside n. Out-of-range 4-only bounds stay array
+        // semantics because zerx 3 refused them.
+        let old_tuple_compatible = min.is_none_or(|m| m <= n) && max.is_none_or(|m| m >= n);
+        // Old JSON import always narrowed prefixItems+items:false to an exact
+        // tuple. Native 4 import keeps the same tuple for the exported tuple
+        // shape (explicit exact min/max), and keeps closed arrays for builder
+        // representations that admit shorter arrays.
+        let native_tuple_shape = min == Some(n) && max == Some(n);
+        let tuple_exact = matches!(rest, ArrayRest::Closed)
+            && old_tuple_compatible
+            && (ctx.mode == ImportMode::LegacyJson || native_tuple_shape);
+        if tuple_exact {
             let mut tb = crate::tuple(items);
             if unique {
                 tb = tb.unique_items();
@@ -2659,7 +2817,12 @@ fn import_object_type(
         for (key, prop_val) in props.iter() {
             let mut field_schema =
                 import_child(prop_val, ctx, path, "properties", Some(key.to_owned()))?;
-            if !required.contains(key) {
+            if required.contains(key) {
+                // Explicit required imported fields stay required even with a
+                // default (retained 4 capability); the flag separates them from
+                // defaulted builder fields.
+                field_schema.modifiers.required = true;
+            } else if prop_val.get("default").is_none() {
                 field_schema = field_schema.optional();
             }
             fields.push((key.to_owned(), field_schema));
@@ -2705,15 +2868,14 @@ fn import_object_type(
     Ok(())
 }
 
-fn format_owned_by_base_marker(kind: &SchemaKind, fmt: &str) -> bool {
+fn format_owned_by_base_marker(_kind: &SchemaKind, fmt: &str) -> bool {
+    // The same names zerx 3 skipped when reconstructing a format modifier:
+    // semantic markers already carry their marker in the base kind, and
+    // email/uuid live in validators. Untyped marker formats are annotations
+    // old import dropped rather than re-exported.
     matches!(
-        (kind, fmt),
-        (SchemaKind::Buffer, "buffer")
-            | (SchemaKind::Record(_), "record")
-            | (SchemaKind::Json, "json")
-            | (SchemaKind::JsonSchema, "jsonschema")
-            | (SchemaKind::Uri, "uri")
-            | (SchemaKind::Url, "url")
+        fmt,
+        "buffer" | "record" | "json" | "jsonschema" | "uri" | "url" | "email" | "uuid"
     )
 }
 
@@ -2880,6 +3042,21 @@ pub fn from_value_schema_with(
     value: &ZerxValue,
     opts: &ImportOptions,
 ) -> Result<Schema, ZerxError> {
+    from_value_schema_mode(value, opts, ImportMode::Native)
+}
+
+pub(crate) fn from_value_schema_legacy_with(
+    value: &ZerxValue,
+    opts: &ImportOptions,
+) -> Result<Schema, ZerxError> {
+    from_value_schema_mode(value, opts, ImportMode::LegacyJson)
+}
+
+fn from_value_schema_mode(
+    value: &ZerxValue,
+    opts: &ImportOptions,
+    mode: ImportMode,
+) -> Result<Schema, ZerxError> {
     if document_depth_exceeds(value, MAX_IMPORT_DOCUMENT_DEPTH) {
         return Err(import_document_depth_error());
     }
@@ -2893,6 +3070,7 @@ pub fn from_value_schema_with(
     let ctx = ImportContext {
         defs: def_names,
         strip_unknown: opts.strip_unknown,
+        mode,
         depth: Cell::new(0),
         phase: Cell::new(ImportPhase::Lookup),
         records: RefCell::new(Vec::new()),

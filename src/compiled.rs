@@ -429,10 +429,10 @@ fn scan_vocabulary(
             match &schema.kind {
                 SchemaKind::Object(body) => {
                     let has_required = !body.all_optional
-                        && body
-                            .shape
-                            .iter()
-                            .any(|(_, field)| !field.modifiers.optional);
+                        && body.shape.iter().any(|(_, field)| {
+                            field.modifiers.required
+                                || (!field.modifiers.optional && field.modifiers.default.is_none())
+                        });
                     if has_required {
                         keys.push("required".to_owned());
                     }
@@ -667,11 +667,6 @@ struct Compiler<'a> {
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
-enum MarkerCompatibility {
-    Ignore,
-    Predicate(FormatEntry),
-}
-
 fn resolve_format(
     schema: &Schema,
     kind: &NodeKind,
@@ -681,43 +676,22 @@ fn resolve_format(
     let Some(name) = schema.modifiers.format.as_deref() else {
         return Ok(None);
     };
-    let marker = matches!(
+    // Legacy marker spellings and built-in annotation formats are annotations
+    // unless the node kind itself is that special type (which establishes the
+    // export marker in its base map). zerx 3 never turned a marker mismatch or
+    // an unknown user format into a compile failure.
+    let annotation_always = matches!(
         name,
         "buffer" | "record" | "json" | "jsonschema" | "uri" | "url" | "float"
     );
-    if marker {
-        let compat = match (name, kind) {
-            ("buffer", NodeKind::Buffer) => MarkerCompatibility::Ignore,
-            ("record", NodeKind::Record(_)) => MarkerCompatibility::Ignore,
-            ("json", NodeKind::Json) => MarkerCompatibility::Ignore,
-            ("jsonschema", NodeKind::JsonSchema) => MarkerCompatibility::Ignore,
-            ("uri", NodeKind::Uri) => MarkerCompatibility::Ignore,
-            ("url", NodeKind::Url) => MarkerCompatibility::Ignore,
-            ("json", NodeKind::Any) => MarkerCompatibility::Ignore,
-            ("float", NodeKind::Number { .. }) => MarkerCompatibility::Ignore,
-            ("uri", _) | ("url", _) => {
-                let entry = vocabulary
-                    .format_entry(name)
-                    .cloned()
-                    .expect("checked format");
-                MarkerCompatibility::Predicate(entry)
-            }
-            _ => {
-                let mut p = path.to_vec();
-                p.push("format".to_owned());
-                return Err(compile_error(
-                    ErrorCode::COMPILE_INVALID,
-                    &p,
-                    format!("format marker `{name}` is incompatible with this schema kind"),
-                ));
-            }
-        };
-        return Ok(match compat {
-            MarkerCompatibility::Ignore => None,
-            MarkerCompatibility::Predicate(entry) => Some(entry),
-        });
+    if annotation_always {
+        return Ok(None);
     }
-    let Some(entry) = vocabulary.format_entry(name) else {
+    let entry = vocabulary.format_entry(name);
+    let Some(entry) = entry else {
+        if vocabulary.allows_format(name) {
+            return Ok(None);
+        }
         let mut p = path.to_vec();
         p.push("format".to_owned());
         return Err(compile_error(
@@ -726,10 +700,11 @@ fn resolve_format(
             format!("format `{name}` is not permitted by the vocabulary"),
         ));
     };
+    // Standard built-ins email/uuid/uri/url keep their old pathways: typed
+    // import creates a validator or kind, while a bare format modifier stays
+    // annotation-only. Caller-registered predicates (`check.is_some()`) are
+    // the explicit format enforcement feature and stay enforced.
     let resolved = match entry.builtin {
-        BuiltinFormat::Email | BuiltinFormat::Uuid | BuiltinFormat::Uri | BuiltinFormat::Url => {
-            Some(entry.clone())
-        }
         BuiltinFormat::None if entry.check.is_some() => Some(entry.clone()),
         _ => None,
     };
@@ -794,6 +769,7 @@ impl<'a> Compiler<'a> {
 
     fn modifiers_are_default(modifiers: &Modifiers) -> bool {
         !modifiers.optional
+            && !modifiers.required
             && !modifiers.nullable
             && modifiers.default.is_none()
             && modifiers.description.is_none()
@@ -807,6 +783,7 @@ impl<'a> Compiler<'a> {
             && modifiers.examples.is_empty()
             && modifiers.title.is_none()
             && !modifiers.defective
+            && modifiers.cycle_path.is_none()
     }
 
     fn node_is_collapsible_open(&self, id: NodeId) -> bool {
@@ -833,9 +810,12 @@ impl<'a> Compiler<'a> {
         &mut self,
         schema: &Schema,
         target: Option<NodeId>,
-        path: Vec<String>,
+        mut path: Vec<String>,
         kind: NodeKind,
     ) -> Result<NodeId, ZerxError> {
+        if let Some(relative) = &schema.modifiers.cycle_path {
+            path.extend(relative.iter().cloned());
+        }
         let format_check = resolve_format(schema, &kind, &self.vocabulary, &path)?;
         let has_predicate = format_check
             .as_ref()
@@ -845,7 +825,12 @@ impl<'a> Compiler<'a> {
             && schema.modifiers.refine.is_empty()
             && !has_predicate;
         let id = match target {
-            Some(id) => id,
+            Some(id) => {
+                if schema.modifiers.cycle_path.is_some() {
+                    self.paths[id] = path;
+                }
+                id
+            }
             None => self.alloc(path),
         };
         self.nodes[id] = Some(Node {
@@ -1108,7 +1093,9 @@ impl<'a> Compiler<'a> {
                                 SchemaKind::String => NodeKind::String,
                                 SchemaKind::Number { integer } => NodeKind::Number {
                                     integer: *integer,
-                                    float_only: schema.modifiers.format.as_deref() == Some("float"),
+                                    // Legacy `format: "float"` is an annotation, not a
+                                    // new enforcement class (zerx 3 behavior).
+                                    float_only: false,
                                 },
                                 SchemaKind::Boolean => NodeKind::Boolean,
                                 SchemaKind::Enum(values) => NodeKind::Enum(values.clone()),
@@ -1355,35 +1342,10 @@ pub(crate) fn compile(schema: &Schema) -> Result<CompiledSchema, ZerxError> {
         vocabulary: compiler.vocabulary,
     };
 
-    // Defaults are validated only after the full graph exists, with the check
-    // engine (no default insertion). Paths are taken from the schema position.
-    let mut default_errors = Vec::new();
-    for (id, node) in arena.nodes.iter().enumerate() {
-        if let Some(ref default) = node.modifiers.default {
-            if let Err(mut err) = arena.check_node(id, default, 0) {
-                let mut path = compiler.paths.get(id).cloned().unwrap_or_default();
-                path.push("default".to_owned());
-                if is_resource_exhaustion(&err) {
-                    path.extend(err.path);
-                    err.path = path;
-                    return Err(err);
-                }
-                path.extend(err.path.clone());
-                let wrapped = ZerxError {
-                    path,
-                    code: ErrorCode::COMPILE_INVALID,
-                    message: format!("default value is invalid: {}", err.message),
-                    received: err.received.clone(),
-                    expected: err.expected.clone(),
-                    inner_errors: vec![err],
-                };
-                default_errors.push(wrapped);
-            }
-        }
-    }
-    if let Some(err) = default_errors.into_iter().next() {
-        return Err(err);
-    }
+    // Invalid defaults are a deferred parse-time concern as in zerx 3:
+    // import, compile and check accept them; only inserting a default during
+    // parse validates it. Builder depth/defective-payload protection is
+    // retained by the earlier compiler checks.
 
     Ok(CompiledSchema {
         arena: Arc::new(arena),
@@ -1561,12 +1523,7 @@ fn run_refinements(node: &Node, value: &ZerxValue) -> Result<(), ZerxError> {
 }
 
 fn required_error(key: &str) -> ZerxError {
-    ZerxError::new(
-        ErrorCode::REQUIRED,
-        format!("required property '{key}' is missing"),
-    )
-    .at(vec![key.to_owned()])
-    .expected("property to be present")
+    ZerxError::new(ErrorCode::REQUIRED, "required field is missing").at(vec![key.to_owned()])
 }
 
 fn unknown_property_error(key: &str, value: &ZerxValue) -> ZerxError {
@@ -1636,9 +1593,11 @@ enum ParseFrame<'s> {
     Object {
         node_id: NodeId,
         entries: Vec<(String, ZerxValue)>,
-        next: usize,
+        processed: Vec<bool>,
+        next_extra: usize,
         out: Map,
         shape_cursor: usize,
+        current: Option<(String, bool)>,
         input_depth: usize,
     },
 }
@@ -1741,26 +1700,62 @@ fn advance_parse_container(arena: &Arena, frame: &mut ParseFrame<'_>) -> ParseAd
         ParseFrame::Object {
             node_id,
             entries,
-            next,
+            processed,
+            next_extra,
             out,
             shape_cursor,
+            current,
             input_depth,
-        } => loop {
-            if *next < entries.len() {
-                let NodeKind::Object(obj) = &arena.nodes[*node_id].kind else {
-                    unreachable!("object frame points at object node")
-                };
-                let key = entries[*next].0.clone();
-                if let Some(&idx) = obj.shape_index.get(key.as_str()) {
-                    let field_id = obj.shape[idx].1;
-                    let item = std::mem::replace(&mut entries[*next].1, ZerxValue::Null);
+        } => {
+            let NodeKind::Object(obj) = &arena.nodes[*node_id].kind else {
+                unreachable!("object frame points at object node")
+            };
+            // Old zerx 3 object reconstruction follows declaration (shape)
+            // order first, then passthrough/typed extras in input order.
+            while *shape_cursor < obj.shape.len() {
+                let (key, field_id) = &obj.shape[*shape_cursor];
+                let found = entries
+                    .iter()
+                    .enumerate()
+                    .position(|(i, (entry_key, _))| !processed[i] && entry_key == key);
+                if let Some(pos) = found {
+                    let key = entries[pos].0.clone();
+                    let item = std::mem::replace(&mut entries[pos].1, ZerxValue::Null);
+                    processed[pos] = true;
+                    *current = Some((key, true));
                     return ParseAdvance::Eval {
-                        node_id: field_id,
+                        node_id: *field_id,
                         value: item,
                         input_depth: *input_depth + 1,
                     };
                 }
-                let item = std::mem::replace(&mut entries[*next].1, ZerxValue::Null);
+                let field = &arena.nodes[*field_id];
+                if field.modifiers.required {
+                    return ParseAdvance::Done(Err(required_error(key)));
+                }
+                if let Some(default) = &field.modifiers.default {
+                    *current = Some((key.clone(), true));
+                    return ParseAdvance::Eval {
+                        node_id: *field_id,
+                        value: default.clone(),
+                        input_depth: *input_depth + 1,
+                    };
+                }
+                if field.modifiers.optional || obj.all_optional {
+                    *shape_cursor += 1;
+                    continue;
+                }
+                return ParseAdvance::Done(Err(required_error(key)));
+            }
+            while *next_extra < entries.len() {
+                let idx = *next_extra;
+                if processed[idx] {
+                    *next_extra += 1;
+                    continue;
+                }
+                let key = entries[idx].0.clone();
+                let item = std::mem::replace(&mut entries[idx].1, ZerxValue::Null);
+                processed[idx] = true;
                 match &obj.extras {
                     CompiledExtras::Closed => unreachable!("unknown gated"),
                     CompiledExtras::Open => {
@@ -1768,10 +1763,10 @@ fn advance_parse_container(arena: &Arena, frame: &mut ParseFrame<'_>) -> ParseAd
                             return ParseAdvance::Done(Err(prepend(err, key)));
                         }
                         out.insert(key, item);
-                        *next += 1;
-                        continue;
+                        *next_extra += 1;
                     }
                     CompiledExtras::Schema(extra) => {
+                        *current = Some((key, false));
                         return ParseAdvance::Eval {
                             node_id: *extra,
                             value: item,
@@ -1780,36 +1775,13 @@ fn advance_parse_container(arena: &Arena, frame: &mut ParseFrame<'_>) -> ParseAd
                     }
                 }
             }
-            let NodeKind::Object(obj) = &arena.nodes[*node_id].kind else {
-                unreachable!("object frame points at object node")
-            };
-            while *shape_cursor < obj.shape.len() {
-                let (key, field_id) = &obj.shape[*shape_cursor];
-                if out.get(key).is_some() {
-                    *shape_cursor += 1;
-                    continue;
-                }
-                let field = &arena.nodes[*field_id];
-                if field.modifiers.optional || obj.all_optional {
-                    if let Some(default) = &field.modifiers.default {
-                        return ParseAdvance::Eval {
-                            node_id: *field_id,
-                            value: default.clone(),
-                            input_depth: *input_depth + 1,
-                        };
-                    }
-                    *shape_cursor += 1;
-                } else {
-                    return ParseAdvance::Done(Err(required_error(key)));
-                }
-            }
             let finished = std::mem::replace(out, Map::new());
             let value = ZerxValue::Object(finished);
-            return ParseAdvance::Done(match run_refinements(&arena.nodes[*node_id], &value) {
+            ParseAdvance::Done(match run_refinements(&arena.nodes[*node_id], &value) {
                 Ok(()) => Ok(value),
                 Err(err) => Err(err),
-            });
-        },
+            })
+        }
         _ => unreachable!("advance_parse_container called on non-container frame"),
     }
 }
@@ -1823,15 +1795,11 @@ impl Arena {
                 integer,
                 float_only,
             } => {
-                if *integer {
-                    types::check_integer(value)?;
-                }
-                if *float_only {
-                    types::check_float_class(value)?;
-                }
-                if !*integer && !*float_only {
-                    types::check_number(value)?;
-                }
+                // zerx 3's number type gate admits every finite number; an
+                // integer node adds IntValidator in builder order, so a
+                // fractional f64 reports not_integer rather than type_mismatch.
+                types::check_number(value)?;
+                let _ = (integer, float_only);
                 Ok(())
             }
             NodeKind::Boolean => types::check_boolean(value),
@@ -1919,7 +1887,11 @@ impl Arena {
             )
             .expected(body.allowed.join(", "))
         })?;
-        let key = types::discriminant_key(disc).ok_or_else(|| {
+        let key = match disc {
+            ZerxValue::F64(f) => types::float_discriminant_key(*f),
+            _ => types::discriminant_key(disc),
+        }
+        .ok_or_else(|| {
             ZerxError::new(
                 ErrorCode::INVALID_DISCRIMINANT,
                 format!("discriminator field '{}' has a non-keyable value", body.key),
@@ -2159,9 +2131,9 @@ impl Arena {
                     }) => match outcome {
                         Ok(()) => {
                             let matched = matched + 1;
-                            if matched == 2 {
-                                result = Some(Err(types::one_of_ambiguous_error(2)));
-                            } else if next_index < variants.len() {
+                            // Count every matching branch before reporting the
+                            // total, as zerx 3 does.
+                            if next_index < variants.len() {
                                 frames.push(CheckFrame::OneOf {
                                     node_id,
                                     variants,
@@ -2171,8 +2143,10 @@ impl Arena {
                                     steps,
                                 });
                                 next = Some((variants[next_index], steps));
-                            } else {
+                            } else if matched == 1 {
                                 result = Some(run_refinements(&self.nodes[node_id], value));
+                            } else {
+                                result = Some(Err(types::one_of_ambiguous_error(matched)));
                             }
                         }
                         Err(err) => {
@@ -2192,6 +2166,8 @@ impl Arena {
                                 next = Some((variants[next_index], steps));
                             } else if matched == 1 {
                                 result = Some(run_refinements(&self.nodes[node_id], value));
+                            } else if matched > 1 {
+                                result = Some(Err(types::one_of_ambiguous_error(matched)));
                             } else {
                                 result = Some(Err(ZerxError::union(Vec::new(), errors)));
                             }
@@ -2260,7 +2236,14 @@ impl Arena {
         }
         for (key, field_id) in &obj.shape {
             let field = &self.nodes[*field_id];
-            if !map.get(key).is_some() && !field.modifiers.optional && !obj.all_optional {
+            if map.get(key).is_some() {
+                continue;
+            }
+            let required = field.modifiers.required
+                || (!field.modifiers.optional
+                    && !obj.all_optional
+                    && field.modifiers.default.is_none());
+            if required {
                 return Err(required_error(key));
             }
         }
@@ -2538,12 +2521,15 @@ impl Arena {
                                 continue;
                             }
                         }
+                        let processed = vec![false; entries.len()];
                         let mut frame = ParseFrame::Object {
                             node_id,
                             entries,
-                            next: 0,
+                            processed,
+                            next_extra: 0,
                             out: Map::new(),
                             shape_cursor: 0,
+                            current: None,
                             input_depth: current_depth,
                         };
                         match advance_parse_container(self, &mut frame) {
@@ -2626,33 +2612,31 @@ impl Arena {
                     } => match outcome {
                         Ok(out) => {
                             let matched = matched + 1;
-                            if matched == 2 {
-                                result = Some(Err(types::one_of_ambiguous_error(2)));
-                            } else {
+                            if success.is_none() {
                                 success = Some(out);
-                                if next_index < variants.len() {
-                                    let candidate = value.clone();
-                                    frames.push(ParseFrame::OneOf {
-                                        node_id,
-                                        variants,
-                                        next_index: next_index + 1,
-                                        value,
-                                        errors,
-                                        matched,
-                                        success,
-                                        input_depth,
-                                        steps,
-                                    });
-                                    next =
-                                        Some((variants[next_index], candidate, input_depth, steps));
-                                } else {
-                                    let out = success.expect("one successful branch");
-                                    result =
-                                        Some(match run_refinements(&self.nodes[node_id], &out) {
-                                            Ok(()) => Ok(out),
-                                            Err(err) => Err(err),
-                                        });
-                                }
+                            }
+                            if next_index < variants.len() {
+                                let candidate = value.clone();
+                                frames.push(ParseFrame::OneOf {
+                                    node_id,
+                                    variants,
+                                    next_index: next_index + 1,
+                                    value,
+                                    errors,
+                                    matched,
+                                    success,
+                                    input_depth,
+                                    steps,
+                                });
+                                next = Some((variants[next_index], candidate, input_depth, steps));
+                            } else if matched == 1 {
+                                let out = success.expect("one successful branch");
+                                result = Some(match run_refinements(&self.nodes[node_id], &out) {
+                                    Ok(()) => Ok(out),
+                                    Err(err) => Err(err),
+                                });
+                            } else {
+                                result = Some(Err(types::one_of_ambiguous_error(matched)));
                             }
                         }
                         Err(err) => {
@@ -2682,6 +2666,8 @@ impl Arena {
                                             Ok(()) => Ok(out),
                                             Err(err) => Err(err),
                                         });
+                                } else if matched > 1 {
+                                    result = Some(Err(types::one_of_ambiguous_error(matched)));
                                 } else {
                                     result = Some(Err(ZerxError::union(Vec::new(), errors)));
                                 }
@@ -2788,42 +2774,34 @@ impl Arena {
                     ParseFrame::Object {
                         node_id,
                         entries,
-                        next: next_index,
+                        processed,
+                        next_extra,
                         mut out,
                         shape_cursor,
+                        mut current,
                         input_depth,
                     } => {
-                        let entry_stage = next_index < entries.len();
-                        let key = if entry_stage {
-                            entries[next_index].0.clone()
-                        } else {
-                            match &self.nodes[node_id].kind {
-                                NodeKind::Object(obj) => obj.shape[shape_cursor].0.clone(),
-                                _ => unreachable!("object frame points at object node"),
-                            }
-                        };
+                        let (key, is_shape) = current
+                            .take()
+                            .unwrap_or_else(|| unreachable!("object eval sets current key"));
                         match outcome {
                             Err(err) => result = Some(Err(prepend(err, key))),
                             Ok(parsed) => {
                                 out.insert(key, parsed);
-                                let mut updated = if entry_stage {
-                                    ParseFrame::Object {
-                                        node_id,
-                                        entries,
-                                        next: next_index + 1,
-                                        out,
-                                        shape_cursor,
-                                        input_depth,
-                                    }
+                                let (shape_cursor, next_extra) = if is_shape {
+                                    (shape_cursor + 1, next_extra)
                                 } else {
-                                    ParseFrame::Object {
-                                        node_id,
-                                        entries,
-                                        next: next_index,
-                                        out,
-                                        shape_cursor: shape_cursor + 1,
-                                        input_depth,
-                                    }
+                                    (shape_cursor, next_extra + 1)
+                                };
+                                let mut updated = ParseFrame::Object {
+                                    node_id,
+                                    entries,
+                                    processed,
+                                    next_extra,
+                                    out,
+                                    shape_cursor,
+                                    current: None,
+                                    input_depth,
                                 };
                                 match advance_parse_container(self, &mut updated) {
                                     ParseAdvance::Eval {
@@ -2986,7 +2964,8 @@ impl NavigationState {
                 } => {
                     let mut bits = 0;
                     if *integer {
-                        bits |= crate::vocabulary::TYPE_INTEGER;
+                        // Integer nodes also accept integral f64 values.
+                        bits |= crate::vocabulary::TYPE_INTEGER | crate::vocabulary::TYPE_FLOAT;
                     }
                     if *float_only {
                         bits |= crate::vocabulary::TYPE_FLOAT;

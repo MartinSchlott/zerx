@@ -23,6 +23,7 @@ scripts/verify api [FILTER]
 scripts/verify derive-macro
 scripts/verify derive-consumer
 scripts/verify derive-compile-fail
+scripts/verify zerx3-compatibility
 scripts/verify --help
 ```
 
@@ -99,6 +100,7 @@ before removal.
 | `derive macro` | `scripts/verify derive-macro` | proc-macro unit tests | consumer compilation | `all` |
 | `derive consumer` | `scripts/verify derive-consumer` | downstream feature wiring and expanded derivations | negative diagnostics | `all` |
 | `derive compile-fail` | `scripts/verify derive-compile-fail` | isolated negative Cargo fixtures with required diagnostic substrings and metadata preflight | runtime behavior | `all` |
+| `zerx3 compatibility` | `scripts/verify zerx3-compatibility` | pinned zerx 3 differential builders/imports, generated values, Lua, diagnostics, output and export; fixture fmt/clippy run in their gates | standards conformance; removed 3 APIs | `all` |
 | *(all)* | `scripts/verify all` | every row above once, same build configuration per gate | — | pre-commit, final validation |
 
 Gate caches are retained across runs. Costs depend on feature/configuration caches; no clean build is required without a concrete reason. The consumer fixture has an empty library target before integration tests: inspect its integration result in the log rather than interpreting the summary's first result as the whole suite.
@@ -136,8 +138,8 @@ the imported counterpart of the existing Lua missing-default case.
 | Area | Boundary | Concern | Perspectives |
 |---|---|---|---|
 | `value`, `value_de` | unit | `value-model` | indexed ordered map editing against a reference model, index invariants after mixed edits and large-object construction, borrowed iterator/accessor storage identity, semantic equality/hash conformance and representation identity, borrowed map-deserializer storage identity, pointer navigation and RFC conformance, exact numeric conversion, strict kinds, typed roundtrip and borrowed deserialization conformance, serde bridge round-trip, type mapping, reserved number protocol and ordinary-struct fidelity, numeric rounding, serialization failures, nesting and serializer-call bounds |
-| `compiled`, `schema`, shared acceptance | unit / concurrency / allocation | `schema-core` | explicit resolution and compiler defects, check/owned parse, defaults/strip/refine, depth and small-stack boundaries, thread sharing and arena release, payload move/copy instrumentation, bounded navigation/type projection and root equivalence |
-| `types` | unit | `types` | per-type happy & sad paths, validator boundaries (incl. class-sensitive `unique_items`, forced hash collisions and shared literal/const/enum equality), integer-only discriminator dispatch, special-type composition, builder-value depth bound |
+| `compiled`, `schema`, shared acceptance | unit / concurrency / allocation | `schema-core` | explicit resolution and compiler defects, check/owned parse, deferred defaults/strip/refine, depth and small-stack boundaries, thread sharing and arena release, payload move/copy instrumentation, bounded navigation/type projection and root equivalence |
+| `types` | unit | `types` | per-type happy & sad paths, validator boundaries (incl. mathematical schema `unique_items`, forced hash collisions and shared literal/const/enum equality), integer-only discriminator dispatch, special-type composition, builder-value depth bound |
 | `ecma_regex` | unit | `types` | ECMA-262 dialect conformance, intersection semantics, refusal classification, nesting bound |
 | `document`, JSON adapter, shared acceptance | unit / conformance | `json-schema` | exact native fixpoint, fallible JSON export, numeric/annotation fidelity, vocabulary/domain restrictions, format ownership/precedence, per-case refusal grammar/paths, progressing/non-progress cycles across import entries, classified mirrored consumer vectors |
 | numeric feature fixture | integration / feature contract | `json-schema`, `value-model` | actual `arbitrary_precision` activation, numeric payloads, malformed/overflow refusal, upstream negative-zero and unchecked integer limitations |
@@ -146,6 +148,7 @@ the imported counterpart of the existing Lua missing-default case.
 | derive macro and fixtures | unit / consumer compilation / diagnostic conformance | `rust-types` | attribute parsing, downstream feature wiring, positive expansion, expected failure diagnostics and unavailable trait directions |
 | `error` | unit | `errors` | code taxonomy, path aggregation, JSON shape, `std::error::Error` propagation |
 | `lua` (feature-gated) | unit | `lua` | schema-directed validation, error precedence, feature contract |
+| zerx 3 compatibility fixture | differential / consumer contract | `types`, `json-schema`, `schema-core`, `lua` | old per-test corpus, accepted official schemas, deterministic generated values, representation-preserving output, complete diagnostics, JSON export, exact keyed retained differences, newer-only schema capabilities |
 | doctests | compile-time | public API surface | boolean and buffer/URI/URL/JSON/JSON-schema builders reject foreign type-specific methods |
 
 The macro, positive consumer and diagnostic harness use isolated manifests and lockfiles. The std-only negative harness preflights offline metadata, rejects unexpected compilation success and rejects resolution/toolchain failures as evidence of a source diagnostic. Its cases are separate Cargo packages; no new external testing library is used.
@@ -167,3 +170,24 @@ filter for diagnosis. Each gate's full output lands in `<target>/verify/logs/<ga
 truncated and overwritten on the next run of that gate. A filtered run, or a raw `cargo`
 invocation run by hand, is a diagnostic aid — it does not satisfy a required gate; the
 unfiltered gate still has to run.
+
+
+## Differential oracle
+
+The isolated fixtures/zerx3-compatibility package compares both revisions in one
+test-only dependency graph. Its preparation script creates a clean detached
+.worktrees/zerx3-oracle at the exact pinned local commit and never fetches or edits
+the old source. Missing objects or dirty/wrong oracle state are setup failures.
+The fixture is excluded from publication and absent from the root runtime graph.
+Its compatible dependency versions may differ from the root lockfile; both compared
+revisions use the same fixture graph.
+
+The vendored official JSON Schema cases are a schema corpus: only cases accepted
+by the old importer enter equality comparison, and the oracle's output replaces
+the suite's standard-validity flag as the expectation. This is not a JSON Schema
+conformance claim. Separate cases cover old refusals and retained newer schemas.
+Exact case/field allowances cover lossless bytes-literal JSON export, structurally
+invalid builder compile diagnostics and corrected reference-depth accounting.
+Any other mismatch fails. Diagnostic comparison includes message, expected and
+received as well as code/path. Native output tagging retains bytes, numeric
+representation and key order.

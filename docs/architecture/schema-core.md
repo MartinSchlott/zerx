@@ -54,8 +54,8 @@ None.
 - Nested definitions MUST merge into the root namespace and refuse conflicting names.
 - Compilation MUST diagnose unresolved/duplicate definitions, defective payloads, invalid patterns and discriminants.
 - Every same-input cycle MUST be rejected even beside a progressing alternative; object fields and array elements MUST count as progress.
-- All graph resolution MUST finish before defaults are checked at their resolved positions.
-- Defaults MUST be checked without inserting defaults or stripping input.
+- Semantic default invalidity MUST NOT fail import, compilation or borrowed checks of absent fields.
+- Owned parsing MUST validate a default when inserting it at its resolved field position.
 - Builder payloads exceeding the value-depth bound MUST be discarded safely and recorded as compile-time defects.
 - Shared callbacks MUST be pure Send+Sync predicates; arena ownership MUST release recursive graphs without owner cycles.
 - Borrowed-handle validation traversal MUST perform no locks, atomic updates, thunk execution or per-node Arc cloning.
@@ -64,21 +64,23 @@ None.
 ### Operations
 
 - Borrowed check MUST preserve the original tree and copy no value, string or buffer payload.
-- Owned parse MUST move retained storage, preserve existing key order and append inserted defaults in declaration order.
+- Owned parse MUST move retained payload storage and reconstruct object fields in declaration order before retained extras.
 - The serde convenience MUST serialize once and invoke owned parse on an explicitly compiled handle.
 - The engine MUST apply depth/type/structural gates, scalar/container constraints, child processing and effective-value refinements in that order.
 - Nullable null MUST short-circuit local constraints inside the admitted vocabulary domain.
 - Check MUST enforce closed extras even when parse stripping was selected.
 - Parse MUST apply prestrip/strip before required/default processing and closed-extra rejection.
-- Missing required MUST fail even with a default; missing optional MUST remain absent during check.
-- Parse MUST insert a validated optional default when absent; explicit null MUST NOT mean absence.
+- Explicitly required imported fields MUST fail when absent even with a default.
+- Builder fields with defaults MUST be omittable without optional; check MUST accept absence without insertion.
+- Parse MUST validate an inserted default; explicit null MUST NOT mean absence.
 - Refine MUST observe original input in check and transformed children/defaults/stripping in parse.
+- Check and parse MAY disagree when refinements depend on inserted defaults or stripping; check MUST NOT construct a transformed copy.
 - Container nesting MUST be counted independently of same-value schema transitions.
 - Same-value traversal MUST have stack-safe bounds that restart per value position without accumulating across siblings.
 - Validation MUST NOT reject valid values solely for input size through a fixed total-work cap.
-- Resource exhaustion MUST propagate as its own error through variants, compile-time default checks and SchemaView alternatives.
+- Resource exhaustion MUST propagate as its own error through variants, default insertion and SchemaView alternatives.
 - Union branches MUST have isolated state; anyOf MUST choose the first success.
-- oneOf MUST stop at the second success and return a unique transformed output only after exclusivity is established.
+- oneOf MUST return a unique transformed output only after exclusivity is established and preserve the full match-count diagnostic.
 - Failed edits MUST NOT roll back caller mutation; transactional callers MUST stage or clone explicitly before root validation.
 
 ### Navigation
@@ -103,6 +105,7 @@ None.
 
 - `D-compiled-schema-execution`
 - `D-operation-specific-strictness`
+- `D-zerx3-schema-behavior`
 - `D-result-only-lossless-export`
 - `D-graph-sharing-schema-views`
 - `D-conservative-schema-projection`

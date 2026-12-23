@@ -26,7 +26,7 @@ This file lists the project's binding design decisions. Entries are normative an
 
 **Decision:** We reject unknown properties by default and distinguish borrowed checking from explicitly stripping owned parsing, not couple transformation to validation or default to permissive objects.
 **Rationale:** The validation boundary must catch injected fields while callers can deliberately transform owned inputs.
-**Consequence:** Borrowed checks MUST reject closed extras; parse-only stripping MUST NOT change exported validity constraints.
+**Consequence:** Borrowed checks MUST reject closed extras; parse-only stripping MUST NOT change exported validity constraints. Defaulted builder fields MUST be omittable without making explicitly required imported fields optional.
 
 ### D-serde-value-model
 
@@ -54,17 +54,24 @@ This file lists the project's binding design decisions. Entries are normative an
 
 ### D-import-fail-closed
 
-**Decision:** We import a JSON Schema as a schema that accepts nothing the source forbids, refusing with `IMPORT_UNSUPPORTED`/`IMPORT_MALFORMED` what zerx cannot reconstruct. We do not import a wider schema, fall back to `any()`, or store an unenforced assertion keyword as `meta`.
-**Rationale:** zerx is strict by design. An imported schema that silently accepts what its source forbids is a security-boundary failure, and a refusal surfaces it to the author.
-**Consequence:** Every assertion keyword on an imported node MUST be enforced by the reconstruction, vacuous for the node's declared type, or refused; `meta` MUST carry only non-assertion keys. A deliberate narrowing, which accepts less than the source, MAY exist only where `docs/architecture/json-schema.md` names it.
+**Decision:** We refuse recognized assertions that cannot be reconstructed, not silently replace them with permissive metadata or fallback schemas.
+**Rationale:** Supported assertions need enforceable meaning while the owner-preserved zerx 3 behavior includes deliberate standard deviations.
+**Consequence:** Recognized assertions MUST be enforced, vacuous for the declared type, or refused. Unknown annotations MUST remain distinct from unsupported assertions; compatibility deviations and retained newer representations MUST follow `D-zerx3-schema-behavior`.
 **Scope:** docs/architecture/json-schema.md
 
 ### D-semantic-value-equality
 
-**Decision:** We use one integer-class-sensitive semantic comparison across value equality and schema membership, not representation equality or cross-class numeric coercion.
+**Decision:** We use integer-class-sensitive semantic comparison for Rust value equality, not representation equality or cross-class numeric coercion.
 **Rationale:** Native consumers require consistent equality independently of integer storage width and object insertion order.
-**Consequence:** New membership and uniqueness operations MUST reuse the semantic relation; representation-sensitive assertions MUST use identity.
-**Scope:** docs/architecture/value-model.md, docs/architecture/types.md, docs/architecture/rust-types.md
+**Consequence:** Rust value equality and hashing MUST retain the same relation; schema membership MUST follow `D-zerx3-schema-behavior`. Representation-sensitive assertions MUST use identity.
+**Scope:** docs/architecture/value-model.md, docs/architecture/rust-types.md
+
+### D-zerx3-schema-behavior
+
+**Decision:** We preserve zerx 3 schema validation and JSON export behavior alongside retained zerx 4 capabilities, not replace existing schema semantics with a stricter language or general standard conformance.
+**Rationale:** The owner's compatibility rule binds consumer documents independently of the Rust execution architecture.
+**Consequence:** Schema membership and uniqueness MUST preserve mathematical numeric equality independently of Rust value equality. Newer representable schemas and retained correctness fixes MUST follow the contracts in `docs/architecture/json-schema.md` and `docs/architecture/schema-core.md`.
+**Scope:** docs/architecture/types.md, docs/architecture/json-schema.md, docs/architecture/schema-core.md, docs/architecture/lua.md
 
 ### D-native-type-conversion
 

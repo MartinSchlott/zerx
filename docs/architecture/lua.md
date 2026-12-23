@@ -58,9 +58,10 @@
 - Non-string hash keys and mixed tables MUST be rejected with representability errors even under free-conversion schemas (`any`, `json`, `jsonschema`) — no silent data loss.
 - An empty Lua table under a free-conversion schema MUST produce an empty `ZerxValue::Array` (the documented disambiguation bias).
 - The discriminator value in a `discriminated_union` MUST be mapped to an infallible scalar placeholder (`Bool`/`I64`/`String`/`Null`) before the Miss/non-keyable path builds its output object; a `Table`-valued discriminator MUST produce the `Null` placeholder, never a recursive table conversion.
-- Every `Float` discriminator MUST remain non-keyable and use a `Null` placeholder; only Lua integer values MAY select integer literal branches.
-- The crate-internal `OneOf` kind MUST transform and parse a Lua value against variants until the second success and return the transformed value only when exactly one variant succeeds; zero successes MUST yield the union error and several MUST yield `ONE_OF_AMBIGUOUS`.
+- Exact integral Lua floating discriminators MUST select matching integer literal branches; nonintegral or unrepresentable floats MUST remain non-keyable.
+- The crate-internal `OneOf` kind MUST return the transformed value only when exactly one variant succeeds; zero successes MUST yield the union error and several MUST yield `ONE_OF_AMBIGUOUS` with the preserved match count.
 
 ## Related Decisions
 
 - `D-lua-schema-directed`
+- `D-zerx3-schema-behavior`
