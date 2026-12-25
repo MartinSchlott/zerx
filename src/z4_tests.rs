@@ -7760,3 +7760,323 @@ fn closed_prefix_imports_share_bounds_diagnostics_and_roundtrips() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Constant fields are checked before all other members
+// ---------------------------------------------------------------------------
+
+/// A recursive `node`: object variants told apart by `kind`, plus a string.
+/// `tag` builds the schema of `kind` for one variant.
+fn z4_tagged_node(
+    form: &str,
+    variants: usize,
+    tag: fn(usize) -> serde_json::Value,
+) -> CompiledSchema {
+    let mut all: Vec<serde_json::Value> = (0..variants)
+        .map(|i| {
+            serde_json::json!({
+                "type": "object",
+                "properties": {"kind": tag(i), "next": {"$ref": "#/$defs/node"}},
+                "required": ["kind", "next"]
+            })
+        })
+        .collect();
+    all.push(serde_json::json!({"type": "string"}));
+    z4_compiled_json(&serde_json::json!({
+        "$defs": {
+            "node": {form: all},
+            "tag0": {"const": "k0"}, "tag1": {"const": "k1"},
+            "tag2": {"const": "k2"}, "tag3": {"const": "k3"}
+        },
+        "$ref": "#/$defs/node"
+    }))
+}
+
+/// `levels[i]` is the `kind` of the object at depth `i`, None leaves it out.
+fn z4_tagged_value(kind_first: bool, levels: &[Option<&str>], leaf: ZerxValue) -> ZerxValue {
+    levels.iter().rev().fold(leaf, |next, kind| {
+        let mut entries = vec![("next".to_owned(), next)];
+        if let Some(kind) = kind {
+            let at = if kind_first { 0 } else { 1 };
+            entries.insert(at, ("kind".to_owned(), ZerxValue::String((*kind).into())));
+        }
+        ZerxValue::Object(entries.into_iter().collect())
+    })
+}
+
+fn z4_check_visits(schema: &CompiledSchema, value: &ZerxValue) -> (Result<(), ZerxError>, usize) {
+    crate::compiled::visit_probe::take();
+    let result = schema.check(value);
+    (result, crate::compiled::visit_probe::take())
+}
+
+#[test]
+fn recursive_variants_with_constant_field_are_checked_in_linear_visits() {
+    type Tag = fn(usize) -> serde_json::Value;
+    let tags: [(&str, Tag); 5] = [
+        ("const", |i| serde_json::json!({"const": format!("k{i}")})),
+        (
+            "enum",
+            |i| serde_json::json!({"enum": [format!("k{i}"), format!("x{i}")]}),
+        ),
+        (
+            "mixed enum",
+            |i| serde_json::json!({"enum": [format!("k{i}"), i]}),
+        ),
+        (
+            "ref",
+            |i| serde_json::json!({"$ref": format!("#/$defs/tag{i}")}),
+        ),
+        (
+            "nullable ref",
+            |i| serde_json::json!({"anyOf": [{"$ref": format!("#/$defs/tag{i}")}, {"type": "null"}]}),
+        ),
+    ];
+    for form in ["oneOf", "anyOf"] {
+        for variants in [2, 4] {
+            for (tag_name, tag) in tags {
+                let schema = z4_tagged_node(form, variants, tag);
+                let last = format!("k{}", variants - 1);
+                for case in ["valid", "bad leaf", "bad kind", "no inner kind", "no kind"] {
+                    let run = |kind_first: bool, depth: usize| {
+                        let mut levels = vec![Some(last.as_str()); depth];
+                        let mut leaf = ZerxValue::String("leaf".into());
+                        match case {
+                            "bad leaf" => leaf = ZerxValue::I64(5),
+                            "bad kind" => levels[depth - 1] = Some("other"),
+                            "no inner kind" => levels[depth - 1] = None,
+                            "no kind" => levels.fill(None),
+                            _ => {}
+                        }
+                        let value = z4_tagged_value(kind_first, &levels, leaf);
+                        let (result, visits) = z4_check_visits(&schema, &value);
+                        assert_eq!(result.is_ok(), case == "valid");
+                        if let Err(err) = result {
+                            assert_eq!(err.code, ErrorCode::UNION_MISMATCH);
+                            assert_eq!(err.inner_errors.len(), variants + 1);
+                        }
+                        visits
+                    };
+                    let label = format!("{form}, {variants} variants, {tag_name}, {case}");
+                    for kind_first in [true, false] {
+                        let [a, b, c] = [4, 8, 12].map(|depth| run(kind_first, depth));
+                        assert_eq!(c - b, b - a, "{label}, kind first: {kind_first}");
+                    }
+                    // Only reached once growth is known to be linear.
+                    let deep = run(false, 90);
+                    assert_eq!(deep, run(true, 90), "{label}");
+                    assert!(deep <= 90 * 6 * variants, "{label}: {deep}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn constant_fields_in_views_and_overlapping_variants() {
+    let tag: fn(usize) -> serde_json::Value = |i| serde_json::json!({"const": format!("k{i}")});
+    let schema = z4_tagged_node("oneOf", 2, tag);
+    let Position::Described(view) = schema.at_pointer("/next").unwrap() else {
+        panic!("next is described");
+    };
+    let visits = |depth: usize| {
+        let value = z4_tagged_value(
+            false,
+            &vec![Some("k1"); depth],
+            ZerxValue::String("leaf".into()),
+        );
+        crate::compiled::visit_probe::take();
+        view.check(&value).unwrap();
+        crate::compiled::visit_probe::take()
+    };
+    assert_eq!(visits(12) - visits(8), visits(8) - visits(4));
+
+    // A matching constant proves nothing: every variant that shares it is
+    // still checked in full and oneOf still counts them all.
+    let same: fn(usize) -> serde_json::Value = |_| serde_json::json!({"const": "k"});
+    let leaf = || ZerxValue::String("leaf".into());
+    for kind_first in [true, false] {
+        let value = z4_tagged_value(kind_first, &[Some("k")], leaf());
+        assert_eq!(
+            z4_tagged_node("oneOf", 2, same)
+                .check(&value)
+                .unwrap_err()
+                .code,
+            ErrorCode::ONE_OF_AMBIGUOUS
+        );
+        z4_tagged_node("anyOf", 2, same).check(&value).unwrap();
+    }
+}
+
+#[test]
+fn constant_field_errors_come_first_in_check_only() {
+    let schema = compile(
+        crate::object([
+            ("a", Schema::from(crate::string())),
+            ("kind", literal("k").into()),
+            ("b", crate::string().into()),
+            ("tag", literal("t").into()),
+            ("maybe", literal("m").optional().into()),
+            ("preset", literal("p").default("p").into()),
+        ])
+        .into(),
+    );
+    let object = |entries: &[(&str, ZerxValue)]| {
+        ZerxValue::Object(
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        )
+    };
+    let s = |text: &str| ZerxValue::String(text.into());
+    let bad = || ZerxValue::I64(1);
+    // (value, check reports, parse reports)
+    let cases = [
+        // Several wrong constants: the first one in the value.
+        (
+            vec![("b", bad()), ("tag", bad()), ("kind", bad()), ("a", bad())],
+            "tag",
+            "a",
+        ),
+        // A missing constant precedes the errors of other members ...
+        (
+            vec![("b", bad()), ("tag", s("t")), ("a", bad())],
+            "kind",
+            "a",
+        ),
+        // ... but not a wrong constant.
+        (vec![("b", bad()), ("tag", s("x"))], "tag", "a"),
+        // Without a constant's error the order of the value stays.
+        (
+            vec![
+                ("b", bad()),
+                ("a", bad()),
+                ("kind", s("k")),
+                ("tag", s("t")),
+            ],
+            "b",
+            "a",
+        ),
+        // Optional and defaulted constants are checked early when present.
+        (
+            vec![
+                ("b", bad()),
+                ("kind", s("k")),
+                ("tag", s("t")),
+                ("maybe", s("x")),
+            ],
+            "maybe",
+            "a",
+        ),
+        (
+            vec![
+                ("b", bad()),
+                ("kind", s("k")),
+                ("tag", s("t")),
+                ("preset", s("x")),
+            ],
+            "preset",
+            "a",
+        ),
+    ];
+    for (entries, check_path, parse_path) in cases {
+        let value = object(&entries);
+        assert_eq!(schema.check(&value).unwrap_err().path, [check_path]);
+        assert_eq!(schema.parse(value).unwrap_err().path, [parse_path]);
+    }
+    // Absent optional and defaulted constants are no error.
+    let valid = object(&[
+        ("a", s("")),
+        ("b", s("")),
+        ("tag", s("t")),
+        ("kind", s("k")),
+    ]);
+    schema.check(&valid).unwrap();
+    compile(
+        crate::object([("kind", Schema::from(literal("k")))])
+            .partial()
+            .into(),
+    )
+    .check(&object(&[]))
+    .unwrap();
+}
+
+#[test]
+fn constant_fields_and_the_depth_limit() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let nest = |depth: usize| {
+                (0..depth).fold(ZerxValue::Array(vec![]), |v, _| ZerxValue::Array(vec![v]))
+            };
+            // A variant ruled out by its constant, wrong or missing, does not
+            // walk a subtree it could only refuse for its depth.
+            let list = serde_json::json!({"type": "array", "items": {"$ref": "#/$defs/list"}});
+            let schema = z4_compiled_json(&serde_json::json!({
+                "$defs": {"list": list},
+                "anyOf": [
+                    {"type": "object", "required": ["kind", "next"], "properties": {
+                        "kind": {"const": "a"}, "next": {"$ref": "#/$defs/list"}}},
+                    {"type": "object", "properties": {"kind": {"const": "b"}, "next": {}}}
+                ]
+            }));
+            // `next` precedes `kind` or stands alone.
+            for (kind, exhausted) in [(Some("a"), true), (Some("b"), false), (None, false)] {
+                let value = z4_tagged_value(false, &[kind], nest(150));
+                let result = schema.check(&value).map_err(|e| e.code);
+                if exhausted {
+                    assert_eq!(result, Err(ErrorCode::PARSE_DEPTH_EXCEEDED));
+                } else {
+                    assert_eq!(result, Ok(()));
+                }
+            }
+
+            // A constant that itself exhausts the limit must not displace the
+            // mismatch that the member order reaches first.
+            let mut node: Schema = crate::union([
+                crate::object([
+                    ("a", Schema::from(crate::string())),
+                    ("kind", literal("k").into()),
+                ])
+                .into(),
+                crate::object([("a", Schema::from(crate::number().int()))])
+                    .passthrough()
+                    .into(),
+            ])
+            .into();
+            let mut value = ZerxValue::Object(
+                [
+                    ("a".to_owned(), ZerxValue::I64(1)),
+                    ("kind".to_owned(), ZerxValue::Array(vec![])),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            for _ in 0..99 {
+                node = crate::array(node).into();
+                value = ZerxValue::Array(vec![value]);
+            }
+            compile(node).check(&value).unwrap();
+
+            // Full depth with the constant last, on a small stack.
+            let tag: fn(usize) -> serde_json::Value =
+                |i| serde_json::json!({"$ref": format!("#/$defs/tag{i}")});
+            let schema = z4_tagged_node("oneOf", 4, tag);
+            let deep = |depth| {
+                z4_tagged_value(
+                    false,
+                    &vec![Some("k3"); depth],
+                    ZerxValue::String("leaf".into()),
+                )
+            };
+            schema.check(&deep(100)).unwrap();
+            assert_eq!(
+                schema.check(&deep(101)).unwrap_err().code,
+                ErrorCode::PARSE_DEPTH_EXCEEDED
+            );
+        })
+        .expect("spawn 2 MiB debug-stack thread")
+        .join()
+        .unwrap();
+}

@@ -67,6 +67,7 @@ None.
 - Owned parse MUST move retained payload storage and reconstruct object fields in declaration order before retained extras.
 - The serde convenience MUST serialize once and invoke owned parse on an explicitly compiled handle.
 - The engine MUST apply depth/type/structural gates, scalar/container constraints, child processing and effective-value refinements in that order.
+- Check MUST test an object's fields that admit only fixed values, including the absence of required ones, before all its other members, so that the sender's member order cannot make variants with a distinguishing constant exponential; their errors MAY therefore precede those of other members.
 - Nullable null MUST short-circuit local constraints inside the admitted vocabulary domain.
 - Check MUST enforce closed extras even when parse stripping was selected.
 - Parse MUST apply prestrip/strip before required/default processing and closed-extra rejection.

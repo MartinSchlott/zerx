@@ -2,7 +2,7 @@
 
 Runtime schema validation for Rust data, including bytes and optional Lua input.
 
-The current release is 4.0.0, tagged `v4.0.0`; main is 4.0.1, untagged. It is not published on crates.io; use the git dependency and pin the tag. The previous Rust API line lives on branch `3.x` and receives fixes only.
+The current release is 4.0.0, tagged `v4.0.0`; main is 4.0.2, untagged. It is not published on crates.io; use the git dependency and pin the tag. The previous Rust API line lives on branch `3.x` and receives fixes only.
 
 ```rust
 use zerx::{Modify, Schema, ZerxValue};
@@ -28,6 +28,8 @@ Validation and JSON export preserve zerx 3 behavior for schemas it accepted, inc
 Arrays with absent `items` have open rest, including after `prefixItems`. Both imports of `prefixItems` with `items:false` retain zerx 3's exact tuple length when `minItems` is absent or at most the prefix length and `maxItems` is absent or at least that length. Use explicit `items:false` for a closed array without a prefix. Open arrays export `items:{}`. String-keyed Rust map descriptions emit object type and `additionalProperties`, without `format:record` or empty `properties`.
 
 Container nesting is bounded at 100 independently of same-value schema traversal. Ref/union chains have a same-value step guard that restarts at each child position; validation has no total-work cap based on input size. Navigation retains separate budgets. Guard exhaustion returns `PARSE_DEPTH_EXCEEDED` through check, parse, views and Lua rather than a variant mismatch.
+
+Recursive `oneOf`/`anyOf` variants without a constant or enum field that tells them apart can take time exponential in the depth of the value. `check` tests such fields first, wherever the value lists them. `parse` and `validate` follow the order of the schema: declare the distinguishing constant first, or use a discriminator. A `serde_json::Value` sorts object members by name unless its `preserve_order` feature is on, so through `from_json_schema` and `to_json_schema` only a discriminator is independent of the field names.
 
 Schema views provide conservative subvalue navigation, checks and possible-type guidance. Successful child checks do not authorize mutation: edit with value pointers/Map operations and check the whole root. `Map` remains insertion ordered with indexed lookup and borrowed iteration; bytes remain distinct from integer arrays. Borrowed serde deserialization remains available.
 

@@ -144,6 +144,12 @@ impl Map {
         Some(&self.entries[idx].1)
     }
 
+    /// The value of a key together with its position in insertion order.
+    pub(crate) fn get_with_position(&self, key: &str) -> Option<(usize, &ZerxValue)> {
+        let idx = *self.index.get(key)?;
+        Some((idx, &self.entries[idx].1))
+    }
+
     /// Borrowed key/value pairs in insertion order; the pair's references point
     /// into the map's stored entries, never into temporary copies.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &ZerxValue)> {

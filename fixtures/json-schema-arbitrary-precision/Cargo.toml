@@ -19,4 +19,4 @@ derive = ["dep:zerx-derive"]
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["arbitrary_precision", "float_roundtrip"] }
 regex = "1"
-zerx-derive = { path = "../../zerx-derive", version = "4.0.1", optional = true }
+zerx-derive = { path = "../../zerx-derive", version = "4.0.2", optional = true }

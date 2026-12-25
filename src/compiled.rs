@@ -20,6 +20,8 @@ pub(crate) type NodeId = usize;
 pub(crate) struct CompiledObject {
     pub(crate) shape: Vec<(String, NodeId)>,
     pub(crate) shape_index: HashMap<String, usize>,
+    /// Ascending shape indices of the fields that admit only constants.
+    pub(crate) constants: Vec<usize>,
     pub(crate) extras: CompiledExtras,
     pub(crate) strip: bool,
     pub(crate) all_optional: bool,
@@ -174,6 +176,26 @@ pub(crate) fn same_value_limit_error() -> ZerxError {
 /// candidate selection.
 pub(crate) fn is_resource_exhaustion(err: &ZerxError) -> bool {
     err.code == ErrorCode::PARSE_DEPTH_EXCEEDED
+}
+
+/// Counts the schema nodes a borrowed check visits, so that tests can pin its
+/// cost without measuring time.
+#[cfg(test)]
+pub(crate) mod visit_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note() {
+        VISITS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The visits since the last call.
+    pub(crate) fn take() -> usize {
+        VISITS.with(|c| c.replace(0))
+    }
 }
 
 fn is_container_value(value: &ZerxValue) -> bool {
@@ -1167,6 +1189,8 @@ impl<'a> Compiler<'a> {
                     let kind = NodeKind::Object(CompiledObject {
                         shape,
                         shape_index,
+                        // Filled in once every reference target is compiled.
+                        constants: Vec::new(),
                         extras,
                         strip: body.strip,
                         all_optional: body.all_optional,
@@ -1329,11 +1353,19 @@ pub(crate) fn compile(schema: &Schema) -> Result<CompiledSchema, ZerxError> {
     // part of this adjacency.
     detect_non_progress_cycles(&compiler.nodes, &compiler.paths)?;
 
-    let nodes: Vec<Node> = compiler
+    let mut nodes: Vec<Node> = compiler
         .nodes
         .into_iter()
         .map(|n| n.expect("every allocated node is compiled"))
         .collect();
+    let constant = constant_nodes(&nodes);
+    for node in &mut nodes {
+        if let NodeKind::Object(obj) = &mut node.kind {
+            obj.constants = (0..obj.shape.len())
+                .filter(|&idx| constant[obj.shape[idx].1])
+                .collect();
+        }
+    }
     let arena = Arena {
         nodes,
         root,
@@ -1350,6 +1382,39 @@ pub(crate) fn compile(schema: &Schema) -> Result<CompiledSchema, ZerxError> {
     Ok(CompiledSchema {
         arena: Arc::new(arena),
     })
+}
+
+/// Which nodes admit nothing but fixed values: constants, enums and null, also
+/// through references and unions made only of those. Requires that same-input
+/// cycles are already rejected, so the followed edges are acyclic.
+fn constant_nodes(nodes: &[Node]) -> Vec<bool> {
+    let mut known: Vec<Option<bool>> = vec![None; nodes.len()];
+    let mut stack = Vec::new();
+    for start in 0..nodes.len() {
+        stack.push(start);
+        while let Some(&id) = stack.last() {
+            if known[id].is_some() {
+                stack.pop();
+                continue;
+            }
+            let targets = match &nodes[id].kind {
+                NodeKind::Literal(_) | NodeKind::Enum(_) | NodeKind::Null => {
+                    known[id] = Some(true);
+                    continue;
+                }
+                NodeKind::Ref(target) => std::slice::from_ref(target),
+                NodeKind::Union(variants) | NodeKind::OneOf(variants) => variants.as_slice(),
+                _ => &[],
+            };
+            let depth = stack.len();
+            stack.extend(targets.iter().filter(|&&t| known[t].is_none()));
+            if stack.len() == depth {
+                known[id] =
+                    Some(!targets.is_empty() && targets.iter().all(|&t| known[t] == Some(true)));
+            }
+        }
+    }
+    known.into_iter().map(|k| k == Some(true)).collect()
 }
 
 fn detect_non_progress_cycles(
@@ -1978,6 +2043,8 @@ impl Arena {
         let mut result: Option<Result<(), ZerxError>> = None;
         loop {
             if let Some((node_id, steps)) = next.take() {
+                #[cfg(test)]
+                visit_probe::note();
                 if steps > MAX_SAME_VALUE_STEPS {
                     result = Some(Err(same_value_limit_error()));
                     continue;
@@ -2215,8 +2282,16 @@ impl Arena {
     ) -> Result<(), ZerxError> {
         let map = value.as_object().expect("checked object");
         let child_depth = input_depth + 1;
+        let settled = if obj.constants.is_empty() {
+            &[]
+        } else {
+            self.check_constant_members(obj, map, child_depth)?
+        };
         for (key, item) in map.iter() {
             if let Some(&idx) = obj.shape_index.get(key) {
+                if settled.binary_search(&idx).is_ok() {
+                    continue;
+                }
                 let field_id = obj.shape[idx].1;
                 self.check_value(field_id, item, child_depth, 0)
                     .map_err(|e| prepend(e, key.to_owned()))?;
@@ -2235,19 +2310,59 @@ impl Arena {
             }
         }
         for (key, field_id) in &obj.shape {
-            let field = &self.nodes[*field_id];
-            if map.get(key).is_some() {
-                continue;
-            }
-            let required = field.modifiers.required
-                || (!field.modifiers.optional
-                    && !obj.all_optional
-                    && field.modifiers.default.is_none());
-            if required {
+            if map.get(key).is_none() && self.is_required(obj, *field_id) {
                 return Err(required_error(key));
             }
         }
         Ok(())
+    }
+
+    fn is_required(&self, obj: &CompiledObject, field_id: NodeId) -> bool {
+        let modifiers = &self.nodes[field_id].modifiers;
+        modifiers.required
+            || (!modifiers.optional && !obj.all_optional && modifiers.default.is_none())
+    }
+
+    /// Checks the constant fields ahead of all other members and returns the
+    /// shape indices it settled. The sender chooses the member order; without
+    /// this, a union variant that its constant rules out would first walk the
+    /// whole subtree of a recursive member, once per variant and level. A
+    /// missing required constant rules a variant out just the same.
+    ///
+    /// Among several failing constants the first one in the value is reported.
+    /// Resource exhaustion settles nothing: it is fatal to a surrounding union,
+    /// so it must not displace a mismatch that the member order reaches first.
+    // Kept out of line so that its locals do not widen the recursive frame.
+    #[inline(never)]
+    fn check_constant_members<'s>(
+        &self,
+        obj: &'s CompiledObject,
+        map: &Map,
+        child_depth: usize,
+    ) -> Result<&'s [usize], ZerxError> {
+        let mut failed: Option<(usize, ZerxError)> = None;
+        let mut missing: Option<&str> = None;
+        for &idx in &obj.constants {
+            let (key, field_id) = &obj.shape[idx];
+            let Some((position, item)) = map.get_with_position(key) else {
+                if missing.is_none() && self.is_required(obj, *field_id) {
+                    missing = Some(key);
+                }
+                continue;
+            };
+            if failed.as_ref().is_some_and(|(first, _)| *first < position) {
+                continue;
+            }
+            if let Err(err) = self.check_value(*field_id, item, child_depth, 0) {
+                failed = Some((position, prepend(err, key.to_owned())));
+            }
+        }
+        match (failed, missing) {
+            (Some((_, err)), _) if is_resource_exhaustion(&err) => Ok(&[]),
+            (Some((_, err)), _) => Err(err),
+            (None, Some(key)) => Err(required_error(key)),
+            (None, None) => Ok(&obj.constants),
+        }
     }
 
     fn check_record_children(
