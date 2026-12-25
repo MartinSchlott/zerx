@@ -7911,7 +7911,7 @@ fn constant_fields_in_views_and_overlapping_variants() {
 #[test]
 fn constant_field_errors_come_first_in_check_only() {
     let schema = compile(
-        crate::object([
+        Schema::from(crate::object([
             ("a", Schema::from(crate::string())),
             ("kind", literal("k").into()),
             ("b", crate::string().into()),
@@ -7920,8 +7920,9 @@ fn constant_field_errors_come_first_in_check_only() {
             ("preset", literal("p").default("p").into()),
             ("nullable", literal("n").nullable().optional().into()),
             ("wrapped", crate::reference("fixed").optional()),
-        ])
-        .into(),
+            ("nothing", crate::null().optional().into()),
+        ]))
+        .with_definitions([("fixed", literal("f").into())]),
     );
     let object = |entries: &[(&str, ZerxValue)]| {
         ZerxValue::Object(
@@ -7986,8 +7987,8 @@ fn constant_field_errors_come_first_in_check_only() {
             vec![
                 ("b", bad()),
                 ("nullable", ZerxValue::Null),
-                ("wrapped", bad()),
                 ("nothing", bad()),
+                ("wrapped", bad()),
             ],
             "nothing",
             "a",
