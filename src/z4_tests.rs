@@ -7918,6 +7918,8 @@ fn constant_field_errors_come_first_in_check_only() {
             ("tag", literal("t").into()),
             ("maybe", literal("m").optional().into()),
             ("preset", literal("p").default("p").into()),
+            ("nullable", literal("n").nullable().optional().into()),
+            ("wrapped", crate::reference("fixed").optional()),
         ])
         .into(),
     );
@@ -7979,6 +7981,33 @@ fn constant_field_errors_come_first_in_check_only() {
             "preset",
             "a",
         ),
+        // Wrapped constants take part; null passes the nullable one.
+        (
+            vec![
+                ("b", bad()),
+                ("nullable", ZerxValue::Null),
+                ("wrapped", bad()),
+                ("nothing", bad()),
+            ],
+            "nothing",
+            "a",
+        ),
+        (
+            vec![
+                ("b", bad()),
+                ("kind", s("k")),
+                ("nullable", ZerxValue::Null),
+                ("wrapped", bad()),
+                ("preset", bad()),
+            ],
+            "wrapped",
+            "a",
+        ),
+        (
+            vec![("b", bad()), ("nullable", bad()), ("wrapped", bad())],
+            "nullable",
+            "a",
+        ),
     ];
     for (entries, check_path, parse_path) in cases {
         let value = object(&entries);
@@ -8002,62 +8031,172 @@ fn constant_field_errors_come_first_in_check_only() {
     .unwrap();
 }
 
+/// `d0` leads to `end` through more references than the same-value guard allows.
+fn z4_over_guard_defs(end: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    let mut defs = z4_long_chain_defs(1200);
+    defs.insert("d1199".into(), end);
+    defs
+}
+
+/// The one place where a former limit error becomes a normal result: a variant
+/// ruled out by its constant no longer reaches a limit further down.
 #[test]
-fn constant_fields_and_the_depth_limit() {
+fn a_ruled_out_variant_does_not_reach_the_same_value_guard() {
+    let mut defs = z4_over_guard_defs(serde_json::json!({"type": "string"}));
+    defs.insert("tag".into(), serde_json::json!({"const": "a"}));
+    let limit = Err(ErrorCode::PARSE_DEPTH_EXCEEDED);
+    let mismatch = Err(ErrorCode::UNION_MISMATCH);
+    // (schema of `kind`, required, result without `kind`, result with null)
+    let tags = [
+        (serde_json::json!({"const": "a"}), true, &Ok(()), &mismatch),
+        (
+            serde_json::json!({"enum": ["a", 1]}),
+            true,
+            &Ok(()),
+            &mismatch,
+        ),
+        (
+            serde_json::json!({"$ref": "#/$defs/tag"}),
+            true,
+            &Ok(()),
+            &mismatch,
+        ),
+        (
+            serde_json::json!({"anyOf": [{"$ref": "#/$defs/tag"}, {"type": "null"}]}),
+            true,
+            &Ok(()),
+            &limit,
+        ),
+        // An omitted default does not rule the variant out.
+        (
+            serde_json::json!({"const": "a", "default": "a"}),
+            false,
+            &limit,
+            &mismatch,
+        ),
+    ];
+    for form in ["oneOf", "anyOf"] {
+        for (tag, required, absent, null) in &tags {
+            let required: &[&str] = if *required {
+                &["kind", "next"]
+            } else {
+                &["next"]
+            };
+            let schema = z4_compiled_json(&serde_json::json!({
+                "$defs": defs.clone(),
+                form: [
+                    {"type": "object", "required": required,
+                     "properties": {"kind": tag, "next": {"$ref": "#/$defs/d0"}}},
+                    {"type": "object", "required": ["next"],
+                     "properties": {"kind": {"const": "b"}, "next": {"type": "string"}}}
+                ]
+            }));
+            let kinds = [
+                (Some(ZerxValue::String("b".into())), &Ok(())),
+                // Not ruled out: the limit is reached and stays fatal.
+                (Some(ZerxValue::String("a".into())), &limit),
+                (Some(ZerxValue::Null), *null),
+                (None, *absent),
+            ];
+            for (kind, expected) in kinds {
+                for kind_first in [true, false] {
+                    let mut entries = vec![("next".to_owned(), ZerxValue::String("x".into()))];
+                    if let Some(kind) = &kind {
+                        let at = if kind_first { 0 } else { 1 };
+                        entries.insert(at, ("kind".to_owned(), kind.clone()));
+                    }
+                    let value = ZerxValue::Object(entries.into_iter().collect());
+                    assert_eq!(
+                        &schema.check(&value).map_err(|e| e.code),
+                        expected,
+                        "{form}, {tag}, {kind:?}, kind first: {kind_first}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The opposite never happens: a constant that itself runs into a limit does
+/// not displace the mismatch that the member order reaches first.
+#[test]
+fn a_constant_behind_the_same_value_guard_adds_no_limit_error() {
+    let schema = z4_compiled_json(&serde_json::json!({
+        "$defs": z4_over_guard_defs(serde_json::json!({"const": "k"})),
+        "anyOf": [
+            {"type": "object", "properties": {
+                "a": {"type": "string"}, "kind": {"$ref": "#/$defs/d0"}}},
+            {"type": "object", "properties": {
+                "a": {"type": "integer"}, "kind": {"type": "string"}}}
+        ]
+    }));
+    let a = ("a".to_owned(), ZerxValue::I64(1));
+    let kind = ("kind".to_owned(), ZerxValue::String("k".into()));
+    schema
+        .check(&ZerxValue::Object(
+            [a.clone(), kind.clone()].into_iter().collect(),
+        ))
+        .unwrap();
+    // Reached first in the value, the limit is fatal as before.
+    assert_eq!(
+        schema
+            .check(&ZerxValue::Object([kind, a].into_iter().collect()))
+            .unwrap_err()
+            .code,
+        ErrorCode::PARSE_DEPTH_EXCEEDED
+    );
+}
+
+/// The variant that remains applies its own depth limit in full.
+#[test]
+fn container_limit_holds_when_a_constant_rules_the_other_variant_out() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            let nest = |depth: usize| {
-                (0..depth).fold(ZerxValue::Array(vec![]), |v, _| ZerxValue::Array(vec![v]))
+            let nest =
+                |depth: usize| (0..depth).fold(ZerxValue::Null, |v, _| ZerxValue::Array(vec![v]));
+            let doc = |extras: serde_json::Value| {
+                serde_json::json!({
+                    "$defs": {"list": {"anyOf": [
+                        {"type": "array", "items": {"$ref": "#/$defs/list"}}, {"type": "null"}
+                    ]}},
+                    "anyOf": [
+                        {"type": "object", "required": ["kind", "next"], "properties": {
+                            "kind": {"const": "a"}, "next": {"$ref": "#/$defs/list"}}},
+                        {"type": "object", "additionalProperties": extras}
+                    ]
+                })
             };
-            // A variant ruled out by its constant, wrong or missing, does not
-            // walk a subtree it could only refuse for its depth.
-            let list = serde_json::json!({"type": "array", "items": {"$ref": "#/$defs/list"}});
-            let schema = z4_compiled_json(&serde_json::json!({
-                "$defs": {"list": list},
-                "anyOf": [
-                    {"type": "object", "required": ["kind", "next"], "properties": {
-                        "kind": {"const": "a"}, "next": {"$ref": "#/$defs/list"}}},
-                    {"type": "object", "properties": {"kind": {"const": "b"}, "next": {}}}
-                ]
-            }));
-            // `next` precedes `kind` or stands alone.
-            for (kind, exhausted) in [(Some("a"), true), (Some("b"), false), (None, false)] {
-                let value = z4_tagged_value(false, &[kind], nest(150));
-                let result = schema.check(&value).map_err(|e| e.code);
-                if exhausted {
-                    assert_eq!(result, Err(ErrorCode::PARSE_DEPTH_EXCEEDED));
-                } else {
-                    assert_eq!(result, Ok(()));
+            let import = |extras, vocabulary| {
+                let options = ImportOptions {
+                    strip_unknown: false,
+                    vocabulary,
+                };
+                let doc = ZerxValue::from_serialize(&doc(extras)).unwrap();
+                compile(from_value_schema_with(&doc, &options).unwrap())
+            };
+            let restricted = Vocabulary::standard()
+                .restrict_types(["array", "object", "string", "null"])
+                .unwrap();
+            let typed = import(
+                serde_json::json!({"anyOf": [{"$ref": "#/$defs/list"}, {"type": "string"}]}),
+                Vocabulary::standard(),
+            );
+            let open = import(serde_json::json!(true), restricted);
+            for schema in [&typed, &open] {
+                for kind_first in [true, false] {
+                    for kind in [Some("b"), None] {
+                        let run = |depth| {
+                            schema
+                                .check(&z4_tagged_value(kind_first, &[kind], nest(depth)))
+                                .map_err(|e| e.code)
+                        };
+                        // The object itself is the hundredth container.
+                        assert_eq!(run(99), Ok(()));
+                        assert_eq!(run(150), Err(ErrorCode::PARSE_DEPTH_EXCEEDED));
+                    }
                 }
             }
-
-            // A constant that itself exhausts the limit must not displace the
-            // mismatch that the member order reaches first.
-            let mut node: Schema = crate::union([
-                crate::object([
-                    ("a", Schema::from(crate::string())),
-                    ("kind", literal("k").into()),
-                ])
-                .into(),
-                crate::object([("a", Schema::from(crate::number().int()))])
-                    .passthrough()
-                    .into(),
-            ])
-            .into();
-            let mut value = ZerxValue::Object(
-                [
-                    ("a".to_owned(), ZerxValue::I64(1)),
-                    ("kind".to_owned(), ZerxValue::Array(vec![])),
-                ]
-                .into_iter()
-                .collect(),
-            );
-            for _ in 0..99 {
-                node = crate::array(node).into();
-                value = ZerxValue::Array(vec![value]);
-            }
-            compile(node).check(&value).unwrap();
 
             // Full depth with the constant last, on a small stack.
             let tag: fn(usize) -> serde_json::Value =

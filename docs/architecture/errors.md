@@ -55,7 +55,7 @@
 ### Compile, navigation and document failures
 
 - Compile failures MUST distinguish defective payloads, duplicate definitions, unresolved references and non-progress cycles with structured schema paths.
-- Existing validation cases MUST preserve zerx 3 code, path, message, expected and received diagnostics except explicitly retained correctness distinctions.
+- Existing validation cases MUST preserve zerx 3 code, path, message, expected and received diagnostics except explicitly retained correctness distinctions. This binds parse, validate and validate_lua; check has no zerx 3 counterpart and orders errors by its own rule in `schema-core`.
 - Invalid defaults MUST produce validation errors when inserted, not semantic compile failures.
 - Import/export MUST distinguish malformed grammar, unsupported assertions and lossless-export refusal.
 - Navigation MUST distinguish malformed paths from resource/depth exhaustion; Excluded MUST remain an outcome rather than an error.
