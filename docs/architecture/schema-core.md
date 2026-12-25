@@ -77,6 +77,7 @@ None.
 - Refine MUST observe original input in check and transformed children/defaults/stripping in parse.
 - Check and parse MAY disagree when refinements depend on inserted defaults or stripping; check MUST NOT construct a transformed copy.
 - Container nesting MUST be counted independently of same-value schema transitions.
+- The container bound MUST hold for every position the engine walks; borrowed check MAY accept open positions under the unrestricted vocabulary unwalked, so acceptance there is no guarantee about the depth of a caller-built value. A restricted vocabulary MUST walk them with the bound.
 - Same-value traversal MUST have stack-safe bounds that restart per value position without accumulating across siblings.
 - Validation MUST NOT reject valid values solely for input size through a fixed total-work cap.
 - Resource exhaustion MUST propagate as its own error through variants, default insertion and SchemaView alternatives.
